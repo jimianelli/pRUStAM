@@ -2,9 +2,8 @@
 
 pRUStAM is a Rust implementation of the historical Eastern Bering Sea walleye
 pollock Model 26.0. The project evaluates and fits the historical model, checks
-objective values and gradients against pinned Rceattle/TMB runs, and explores
-sparse Laplace calculations with simulated spatial models. The benchmarks in
-the walkthrough describe the specific model and workloads tested.
+objective values and gradients against pinned Rceattle/TMB runs, and compares
+fitting and Laplace integration for the pollock assessment.
 
 ## Walkthrough
 
@@ -15,6 +14,9 @@ links under `results/` require the original local benchmark outputs.
 
 The [Quarto source](model26-walkthrough.qmd) explains the equations, shows the
 corresponding Rust code, and lists commands for repeating the comparisons.
+
+The [simulated spatial random-effects benchmarks](https://jimianelli.github.io/sdmRust/simulated-spde.html)
+are documented with sdmRust.
 
 ## Build and check
 
