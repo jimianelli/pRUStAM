@@ -1,0 +1,14 @@
+/target/
+/local-fixtures/
+/results/
+/.quarto/
+/model26-walkthrough_files/
+.RData
+.Rhistory
+.Ruserdata
+.DS_Store
+*.log
+*.o
+*.so
+*.dylib
+*.dll

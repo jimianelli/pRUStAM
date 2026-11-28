@@ -1,0 +1,2227 @@
+---
+title: "EBS pollock Model 26.0 in Rust"
+subtitle: "A walkthrough of the historical assessment equations and code"
+lightbox: true
+format:
+  html:
+    toc: true
+    toc-depth: 4
+    minimal: true
+    theme: none
+    embed-resources: true
+    html-math-method: mathml
+    code-overflow: wrap
+    include-in-header:
+      text: |
+        <style>
+        body { max-width: 60rem; margin: 2rem auto; padding: 0 1.2rem; color: #1b252a;
+               font: 1rem/1.6 system-ui, sans-serif; }
+        h1, h2, h3 { color: #173a4b; line-height: 1.25; }
+        h2 { margin-top: 2.5rem; }
+        a { color: #125b81; }
+        pre { background: #f1f4f6; border-left: 3px solid #7d9eab; padding: .85rem 1rem;
+              overflow-x: auto; font-size: .9rem; }
+        code { font-family: ui-monospace, monospace; }
+        nav#TOC { background: #f4f7f8; padding: .7rem 1rem; }
+        math[display="block"] { overflow-x: auto; }
+        img { max-width: 100%; height: auto; }
+        </style>
+---
+
+This walkthrough follows the Rust evaluator from the estimated parameters to the objective and gradient. Each section pairs equations with excerpts from the code that implements them. The reference is the selected catch-revised Model 26.0 fit through 2026, saved on November 4, 2026. Its run directory is `results/catch-csv-20261104/rceattle/26_0`. The pinned reference uses Rceattle 5.64.0.9001, based on upstream commit `0935e3965b5b8d2765f55c0ba0351c0adf27f7b2`, and TMB 1.9.21.
+
+The historical model follows one stock over 63 years, from 1964 to 2026. It represents ages 1 through 15+, one fishery and seven fleet slots in total. BTS age 1 is switched off. Natural mortality, maturity, sex ratio and the annual weight schedules are fixed inputs. Recruitment deviations and selectivity deviations are estimated with penalties in the joint objective.
+
+The [simulated SPDE benchmark](#simulated-spatial-random-effects-in-rust-and-tmb) compares Rust and TMB with 64 to 40,000 spatial random effects. The [40,000-effect comparison](#fixed-kappa-on-a-200-by-200-grid) includes both Rust solvers. The [larger-domain Poisson experiment](#poisson-spde-on-a-larger-domain) checks how spatial extent affects estimation of $\kappa$.
+
+### A short guide to reading the Rust
+
+- `let` gives a value a name. A `for` loop repeats a calculation over years, ages or fleets.
+- `.at(&[0, year])` reads an array cell. The zero selects the first entry of that dimension. Within the stock, age 1 is index 0 and age 15+ is index 14.
+- `T` stands for either an ordinary number or a number that records the operations needed for automatic differentiation. `T::c(...)` supplies a constant on that same numeric type.
+- `&[...]` passes a list of indices without copying an array. `x.exp()` and `x.ln()` are $\exp(x)$ and $\log(x)$.
+
+To follow a cohort, start with age-1 recruits in 2020. The age-transition equation carries the survivors into age 2 in 2021. A survey row in 2021 applies survival to that survey's observation month and the fleet's age-2 selectivity. For a biomass index it then applies the corresponding age-2 weight. The cohort contributes a number or a biomass to the survey prediction according to the index units.
+
+### Simulated SPDE with spatial random effects {#simulated-spatial-random-effects-in-rust-and-tmb}
+
+This simulation uses a stochastic partial differential equation (SPDE) to define a spatial field. It places one latent effect and one noisy observation at each interior grid point of a unit square. The four grids contain 64, 256, 1,024, and 10,000 random effects. A finite-difference approximation to the spatial operator $\kappa^2-\Delta$ uses the four nearest neighbors and fixes the field to zero at the boundary. With grid spacing $h$, let $A$ be that discrete operator. Both engines use the same precision matrix and observation model,
+
+$$
+u\sim N(0,Q^{-1}), \qquad Q=\tau^2h^2A^\mathsf{T}A, \qquad
+y_i\mid u_i\sim N(u_i,\sigma^2).
+$$
+
+The simulation uses $\kappa=3$, $\sigma=0.05$, and $\tau=0.7$, with one field drawn at each grid resolution. For each field, both engines estimate $\log\tau$ from the same observations. They start at $\tau=1.2$ and use bounds of $0.02$ and $20$ on $\tau$. With Gaussian observations and a Gaussian spatial field, the Laplace integral over $u$ is exact. In the first comparison, Rust uses a banded Cholesky factorization and an analytic gradient. TMB uses its sparse AD and Laplace evaluator with `u` declared random. [Rust spatial evaluator](src/spde.rs) · [TMB template](spde_gaussian_tmb.cpp) · [Simulation and timings](benchmark_spde.R)
+
+```{r}
+#| echo: false
+#| label: simulated-spde-benchmark
+spde_read <- function(table) {
+  paths <- paste0("results/spde_", c("", "10000_"), table, ".csv")
+  do.call(rbind, lapply(paths, read.csv))
+}
+spde_eval <- spde_read("evaluations")
+spde_fits <- spde_read("fits")
+spde_agreement <- spde_read("agreement")
+stopifnot(identical(sort(unique(spde_fits$effects)), c(64L, 256L, 1024L, 10000L)), nrow(spde_fits) == 40L,
+          all(spde_fits$max_abs_gradient < 1e-4), all(spde_fits$inner_max_abs_gradient < 1e-7),
+          all(spde_fits$min_cholesky_diagonal > 0), all(spde_fits$min_bound_margin > 0),
+          max(spde_agreement$reference_nll_difference) < 1e-7,
+          max(spde_agreement$reference_gradient_difference) < 1e-7)
+spde_times <- spde_eval |>
+  dplyr::group_by(effects, engine, operation) |>
+  dplyr::summarise(milliseconds = median(milliseconds), .groups = "drop") |>
+  tidyr::pivot_wider(names_from = operation, values_from = milliseconds)
+spde_refits <- spde_fits |>
+  dplyr::group_by(effects, engine) |>
+  dplyr::summarise(refit_ms = 1000 * median(total_seconds), port_seconds = median(optimizer_seconds),
+                   polish_steps = median(polish_steps), tau = median(tau),
+                   mode_rmse = median(mode_rmse), .groups = "drop")
+spde_10k_rust <- subset(spde_refits, effects == 10000L & engine == "Rust")
+spde_10k_tmb <- subset(spde_refits, effects == 10000L & engine == "TMB")
+spde_factor_sparsity <- read.csv("results/spde_10000_factor_sparsity.csv")
+stopifnot(spde_factor_sparsity$effects == 10000L,
+          spde_factor_sparsity$reordered_factor_nonzero < spde_factor_sparsity$natural_factor_nonzero)
+spde_table <- dplyr::left_join(spde_times, spde_refits, by = c("effects", "engine")) |>
+  dplyr::arrange(effects, engine) |>
+  dplyr::select(effects, engine, objective, gradient, refit_ms, tau, mode_rmse)
+gt::gt(spde_table) |>
+  gt::tab_caption("Spatial simulation timings and estimates by number of random effects") |>
+  gt::cols_label(effects = "Random effects", engine = "Engine", objective = "Objective (ms)",
+                 gradient = "Gradient (ms)", refit_ms = "Total refit (ms)", tau = "Estimated τ",
+                 mode_rmse = "Field RMSE") |>
+  gt::fmt_integer(columns = effects) |>
+  gt::fmt_number(columns = c(objective, gradient, refit_ms, tau, mode_rmse), decimals = 3)
+```
+
+The table shows median times over five trials per grid and engine. The 100 × 100 grid was timed in a separate run with the same protocol. Total refit time includes the marginal curvature check for $\log\tau$. The field RMSE compares the fitted conditional mode with the simulated field. An independent Gaussian integral, computed in the sine basis of the grid, agreed with both engines within `r formatC(max(spde_agreement$reference_nll_difference), digits = 2, format = "e")` for the objective and `r formatC(max(spde_agreement$reference_mode_difference), digits = 2, format = "e")` for any spatial effect. Each refit ended within the bounds, with positive curvature and an inner gradient below $10^{-7}$. [Smaller-grid accuracy checks](results/spde_agreement.csv) · [10,000-effect accuracy checks](results/spde_10000_agreement.csv) · [10,000-effect benchmark log](results/spde_10000_benchmark.log)
+
+At 10,000 effects, TMB's `nlminb()` pass took `r formatC(spde_10k_tmb$port_seconds, digits = 2, format = "f")` s compared with `r formatC(spde_10k_rust$port_seconds, digits = 2, format = "f")` s for Rust. The shared polishing routine took `r spde_10k_rust$polish_steps` Newton step in each Rust fit and `r spde_10k_tmb$polish_steps` in each TMB fit. That accounts for the reversal in total time. Both engines estimated $\tau$ at `r formatC(spde_10k_rust$tau, digits = 9, format = "f")`. [10,000-effect refit trials](results/spde_10000_fits.csv)
+
+#### Sparse Cholesky and Takahashi at 10,000 effects {#sparse-cholesky-and-takahashi-at-10000-effects}
+
+The sparse Rust solver uses nested dissection to reorder the grid. Each bisection reserves a two-line separator because the squared SPDE operator connects points up to two grid steps apart. Rust eliminates both subregions before their separator. It records the entries that can fill in during Cholesky factorization once, then reuses that pattern as $\tau$ changes. The conditional precision is $H=Q+\sigma^{-2}I$. Rust solves for the mode in the reordered coordinates and maps it back to grid order. [Grid ordering](src/spde/ordering.rs) · [Sparse Cholesky](src/spde/sparse_factor.rs) · [SPDE integration](src/spde/sparse.rs)
+
+For this Gaussian model, the derivative of the marginal negative log likelihood with respect to $\eta=\log\tau$ simplifies to
+
+$$
+\frac{\partial f_{\mathrm{marg}}}{\partial\eta}
+= \widehat u^\mathsf{T}Q\widehat u-\sigma^{-2}\operatorname{tr}(H^{-1}).
+$$
+
+Both Rust solvers use the Takahashi recursion for the inverse trace. The sparse solver works backwards through the filled Cholesky columns. It computes the selected off-diagonal entries needed to obtain the diagonal of $H^{-1}$, storing them on the filled pattern. [Rust selected inverse](src/spde/selected_inverse.rs) · [Lin et al. on selected inversion](https://math.berkeley.edu/~linlin/publications/selinv.pdf)
+
+```{r}
+#| echo: false
+#| label: simulated-spde-sparse-timing
+sparse_spde_read <- function(table) read.csv(paste0("results/spde_10000_sparse_", table, ".csv"))
+sparse_spde_eval <- sparse_spde_read("evaluations")
+sparse_spde_fits <- sparse_spde_read("fits")
+sparse_spde_checks <- sparse_spde_read("agreement")
+sparse_spde_setup <- sparse_spde_read("setup")
+sparse_spde_order <- c("Rust sparse", "Rust banded", "TMB")
+sparse_spde_pattern <- subset(sparse_spde_setup, engine == "Rust sparse")
+stopifnot(nrow(sparse_spde_fits) == 15L, nrow(sparse_spde_eval) == 45L,
+          nrow(sparse_spde_checks) == 6L, all(sparse_spde_fits$effects == 10000L),
+          identical(sort(unique(sparse_spde_fits$engine)), sort(sparse_spde_order)),
+          all(with(sparse_spde_fits, table(engine, trial)) == 1L),
+          sparse_spde_pattern$precision_entries == spde_factor_sparsity$hessian_lower_nonzero)
+sparse_spde_times <- sparse_spde_eval |>
+  dplyr::group_by(engine, operation) |>
+  dplyr::summarise(milliseconds = median(milliseconds), .groups = "drop") |>
+  tidyr::pivot_wider(names_from = operation, values_from = milliseconds)
+sparse_spde_refits <- sparse_spde_fits |>
+  dplyr::group_by(engine) |>
+  dplyr::summarise(port_seconds = median(optimizer_seconds), polish_steps = median(polish_steps),
+                   total_seconds = median(total_seconds), .groups = "drop")
+sparse_spde_timing <- dplyr::left_join(sparse_spde_times, sparse_spde_refits, by = "engine") |>
+  dplyr::arrange(match(engine, sparse_spde_order)) |>
+  dplyr::select(engine, objective, gradient, hessian, port_seconds, polish_steps, total_seconds)
+sparse_spde_fill_reduction <- 1 - sparse_spde_pattern$factor_slots / spde_factor_sparsity$natural_factor_nonzero
+gt::gt(sparse_spde_timing) |>
+  gt::tab_caption("Median timings for five fits on the same 100 × 100 SPDE grid") |>
+  gt::cols_label(engine = "Engine", objective = "Objective (ms)", gradient = "Gradient (ms)",
+                 hessian = "Marginal Hessian (ms)", port_seconds = "PORT (s)",
+                 polish_steps = "Polish steps", total_seconds = "Total refit (s)") |>
+  gt::fmt_number(columns = c(objective, gradient, hessian, port_seconds, total_seconds), decimals = 3) |>
+  gt::fmt_integer(columns = polish_steps)
+```
+
+Rust's nested dissection produced `r format(sparse_spde_pattern$factor_slots, big.mark = ",")` factor slots, `r formatC(100 * sparse_spde_fill_reduction, digits = 1, format = "f")`% fewer than the factor in grid order. The sparse engine's setup took `r formatC(sparse_spde_pattern$seconds, digits = 3, format = "f")` s once, including ordering, symbolic analysis, and the prior determinant. The table compares evaluations at the same three trial vectors and refits from the same observations, starting value, and bounds. The refit total includes Newton polishing, the final marginal Hessian, and its Cholesky factorization. Engine setup occurs before timing. [Setup and fill counts](results/spde_10000_sparse_setup.csv) · [Evaluation trials](results/spde_10000_sparse_evaluations.csv) · [Refit trials](results/spde_10000_sparse_fits.csv)
+
+```{r}
+#| echo: false
+#| label: simulated-spde-sparse-convergence
+sparse_spde_accuracy <- sparse_spde_fits |>
+  dplyr::group_by(engine) |>
+  dplyr::summarise(tau = median(tau), port = paste(sort(unique(optimizer_code)), collapse = ", "),
+                   outer_score = max(max_abs_gradient), inner_score = max(inner_max_abs_gradient),
+                   min_outer_chol = min(min_cholesky_diagonal),
+                   min_inner_eigenvalue = min(inner_min_eigenvalue), .groups = "drop") |>
+  dplyr::arrange(match(engine, sparse_spde_order))
+stopifnot(all(sparse_spde_accuracy$outer_score < 1e-4), all(sparse_spde_accuracy$inner_score < 1e-7),
+          all(sparse_spde_accuracy$min_outer_chol > 0), all(sparse_spde_accuracy$min_inner_eigenvalue > 0),
+          all(sparse_spde_fits$min_bound_margin > 0), diff(range(sparse_spde_fits$tau)) < 1e-6,
+          max(sparse_spde_checks$reference_nll_difference) < 1e-7,
+          max(sparse_spde_checks$reference_gradient_difference) < 1e-7,
+          max(sparse_spde_checks$reference_mode_difference) < 1e-8)
+gt::gt(sparse_spde_accuracy) |>
+  gt::tab_caption("Convergence and positive-curvature checks for all 10,000-effect fits") |>
+  gt::cols_label(engine = "Engine", tau = "Estimated τ", port = "PORT code",
+                 outer_score = "Outer max |gradient|", inner_score = "Inner max |gradient|",
+                 min_outer_chol = "Smallest outer Cholesky diagonal",
+                 min_inner_eigenvalue = "Smallest inner eigenvalue") |>
+  gt::fmt_number(columns = tau, decimals = 9) |>
+  gt::fmt_number(columns = c(min_outer_chol, min_inner_eigenvalue), decimals = 3) |>
+  gt::fmt_scientific(columns = c(outer_score, inner_score), decimals = 2)
+```
+
+Across the shared trial vectors and fitted endpoints, the largest absolute differences from the independent sine-basis reference were `r formatC(max(sparse_spde_checks$reference_nll_difference), digits = 2, format = "e")` for the marginal objective, `r formatC(max(sparse_spde_checks$reference_gradient_difference), digits = 2, format = "e")` for its derivative, and `r formatC(max(sparse_spde_checks$reference_mode_difference), digits = 2, format = "e")` for an entry of the conditional mode. The inner eigenvalue check uses the known spectrum of the grid operator. [Pointwise accuracy checks](results/spde_10000_sparse_agreement.csv) · [Benchmark log](results/spde_10000_sparse_benchmark.log)
+
+#### Fixed kappa on a 200 × 200 grid {#fixed-kappa-on-a-200-by-200-grid}
+
+The 40,000-effect comparison uses the same unit-square model, true parameters, starting value $\tau=1.2$, and bounds $[0.02,20]$. The three engines receive the same simulated observations. There are three serial refits per engine with a rotated run order. Each evaluation trial visits the three shared vectors once for the objective, gradient, and marginal Hessian. The refit times include any Newton polish and the final marginal curvature calculation. [Benchmark script](benchmark_spde.R)
+
+```{r}
+#| echo: false
+#| label: simulated-spde-40000-timing
+spde_40k_read <- function(table) read.csv(paste0("results/spde_40000_sparse_", table, ".csv"))
+spde_40k_eval <- spde_40k_read("evaluations")
+spde_40k_fit <- spde_40k_read("fits")
+spde_40k_checks <- spde_40k_read("agreement")
+spde_40k_setup <- spde_40k_read("setup")
+spde_40k_pattern <- subset(spde_40k_setup, engine == "Rust sparse")
+stopifnot(nrow(spde_40k_fit) == 9L, nrow(spde_40k_eval) == 27L,
+          all(spde_40k_fit$effects == 40000L),
+          all(with(spde_40k_fit, table(engine, trial)) == 1L),
+          all(spde_40k_fit$max_abs_gradient < 1e-4),
+          all(spde_40k_fit$inner_max_abs_gradient < 1e-7),
+          all(spde_40k_fit$min_bound_margin > 0),
+          all(spde_40k_fit$min_cholesky_diagonal > 0),
+          all(spde_40k_fit$inner_min_eigenvalue > 0))
+spde_40k_timing <- spde_40k_eval |>
+  dplyr::group_by(engine, operation) |>
+  dplyr::summarise(milliseconds = median(milliseconds), .groups = "drop") |>
+  tidyr::pivot_wider(names_from = operation, values_from = milliseconds) |>
+  dplyr::left_join(spde_40k_fit |>
+    dplyr::group_by(engine) |>
+    dplyr::summarise(port_s = median(optimizer_seconds), polish_steps = median(polish_steps),
+                     total_s = median(total_seconds), tau = median(tau), .groups = "drop"), by = "engine") |>
+  dplyr::arrange(match(engine, sparse_spde_order)) |>
+  dplyr::select(engine, objective, gradient, hessian, port_s, polish_steps, total_s, tau)
+gt::gt(spde_40k_timing) |>
+  gt::tab_caption("Median timing and estimated scale on the same 40,000-effect grid") |>
+  gt::cols_label(engine = "Engine", objective = "Objective (ms)", gradient = "Gradient (ms)",
+                 hessian = "Marginal Hessian (ms)", port_s = "PORT (s)",
+                 polish_steps = "Polish steps", total_s = "Total refit (s)", tau = "Estimated τ") |>
+  gt::fmt_number(columns = c(objective, gradient, hessian, port_s, total_s), decimals = 3) |>
+  gt::fmt_number(columns = tau, decimals = 9) |>
+  gt::fmt_integer(columns = polish_steps)
+```
+
+On this grid, TMB took `r formatC(spde_40k_timing$total_s[spde_40k_timing$engine == "TMB"] / spde_40k_timing$total_s[spde_40k_timing$engine == "Rust sparse"], digits = 1, format = "f")` times as long as sparse Rust. Banded Rust took `r formatC(spde_40k_timing$total_s[spde_40k_timing$engine == "Rust banded"] / spde_40k_timing$total_s[spde_40k_timing$engine == "Rust sparse"], digits = 1, format = "f")` times as long. The sparse factor used `r format(spde_40k_pattern$factor_slots, big.mark = ",")` entries. Its one-time setup took `r formatC(spde_40k_pattern$seconds, digits = 3, format = "f")` s. [Per-call timing trials](results/spde_40000_sparse_evaluations.csv) · [Refit checks](results/spde_40000_sparse_fits.csv)
+
+At this grid size, the fixed-parameter determinant and score sum contributions from all 40,000 cells. The accuracy gates for the normalized objective and its gradient were $5\times10^{-7}$ and $10^{-6}$. Across all paired trial vectors and fitted endpoints, the largest differences from the independent sine reference were `r formatC(max(spde_40k_checks$reference_nll_difference), digits = 2, format = "e")` for the marginal objective, `r formatC(max(spde_40k_checks$reference_gradient_difference), digits = 2, format = "e")` for the gradient, and `r formatC(max(spde_40k_checks$reference_mode_difference), digits = 2, format = "e")` for an entry of the conditional mode. The largest outer score at a fit was `r formatC(max(spde_40k_fit$max_abs_gradient), digits = 2, format = "e")`. All refits ended inside the bounds with positive inner and outer curvature. [Reference agreement](results/spde_40000_sparse_agreement.csv)
+
+#### Estimate kappa in the Gaussian model {#estimate-kappa-in-the-gaussian-model}
+
+The two-parameter follow-up estimates $\theta=(\log\tau,\log\kappa)$ from the same Gaussian field and observations. Larger $\kappa$ gives a shorter spatial dependence scale. All three solvers start from $(\tau,\kappa)=(1.2,3)$ and use the original bounds on $\tau$ and $[0.05,100]$ for $\kappa$. A change in $\kappa$ shifts the diagonal of $A$. Squaring that shifted operator changes the precision values while preserving the stencil pattern. Sparse Rust reuses its symbolic factorization. [Rust Gaussian evaluator](src/spde/kappa.rs) · [TMB template with both scales](spde_gaussian_kappa_tmb.cpp)
+
+```{r}
+#| echo: false
+#| label: simulated-spde-kappa-gaussian
+spde_kappa_read <- function(family, table) {
+  read.csv(paste0("results/spde_40000_kappa_", family, "_", table, ".csv"))
+}
+gaussian_kappa_fit <- spde_kappa_read("gaussian", "fits")
+gaussian_kappa_uncertainty <- spde_kappa_read("gaussian", "uncertainty")
+gaussian_kappa_reference <- spde_kappa_read("gaussian", "reference_fit")
+gaussian_kappa_profile <- spde_kappa_read("gaussian", "reference_profile")
+stopifnot(nrow(gaussian_kappa_fit) == 3L, all(gaussian_kappa_fit$effects == 40000L),
+          all(gaussian_kappa_fit$optimizer_code == 0L),
+          all(!gaussian_kappa_fit$bound_active),
+          all(gaussian_kappa_fit$max_projected_gradient < 1e-4),
+          all(gaussian_kappa_fit$inner_max_abs_gradient < 1e-4),
+          all(gaussian_kappa_fit$inner_eigenvalue_lower_bound > 0),
+          all(gaussian_kappa_fit$min_outer_eigenvalue > 0),
+          is.finite(gaussian_kappa_reference$kappa_profile_upper))
+gaussian_kappa_display <- subset(gaussian_kappa_uncertainty, method != "TMB",
+                                select = c(method, tau, kappa, log_kappa_se, kappa_se,
+                                           log_scale_correlation))
+gt::gt(gaussian_kappa_display) |>
+  gt::tab_caption("Joint Gaussian scale estimates and local standard errors at 40,000 effects") |>
+  gt::cols_label(method = "Method", tau = "Estimated τ", kappa = "Estimated κ",
+                 log_kappa_se = "SE(log κ)", kappa_se = "SE(κ)", log_scale_correlation = "Log-scale correlation") |>
+  gt::fmt_number(columns = c(tau, kappa, log_kappa_se, kappa_se, log_scale_correlation), decimals = 4)
+```
+
+The sine basis gives an exact marginal likelihood for the Gaussian case. Profiling it over $\kappa$ re-estimates $\tau$ at each value. The 95% likelihood interval reaches the lower search bound of `r formatC(gaussian_kappa_reference$kappa_profile_lower, digits = 2, format = "f")` and crosses the cutoff at `r formatC(gaussian_kappa_reference$kappa_profile_upper, digits = 2, format = "f")`. The profile shows how little this field distinguishes small values of $\kappa$. The local standard error summarizes curvature near the fit. [Gaussian fit checks](results/spde_40000_kappa_gaussian_fits.csv) · [Engine and sine-basis agreement](results/spde_40000_kappa_gaussian_agreement.csv) · [Profile values](results/spde_40000_kappa_gaussian_reference_profile.csv)
+
+```{r}
+#| echo: false
+#| label: fig-spde-kappa-profile
+#| fig-cap: "Gaussian likelihood profile for kappa after refitting tau at each grid point"
+#| fig-alt: "Profile for kappa on the log scale. The curve is nearly flat at the lower search bound and crosses the 95 percent cutoff near kappa 5.7."
+#| fig-width: 7.8
+#| fig-height: 4.4
+ggplot2::ggplot(subset(gaussian_kappa_profile, delta_nll <= 4.5), ggplot2::aes(kappa, delta_nll)) +
+  ggplot2::geom_hline(yintercept = gaussian_kappa_reference$profile_nll_cutoff,
+                       colour = "#737373", linetype = "dashed") +
+  ggplot2::geom_vline(xintercept = gaussian_kappa_reference$kappa, colour = "#737373", linetype = "dotted") +
+  ggplot2::geom_line(colour = "#145683", linewidth = 0.9) +
+  ggplot2::scale_x_log10() +
+  ggplot2::labs(x = expression(kappa), y = "Increase in negative log likelihood") +
+  ggthemes::theme_few(base_size = 12)
+```
+
+#### Poisson observations and kappa uncertainty {#poisson-observations-and-kappa-uncertainty}
+
+The Poisson trial draws new counts from the same latent field with a known exposure of 400. It uses $y_i\mid u_i\sim\operatorname{Poisson}(400\exp(u_i))$. Both engines estimate $\tau$ and $\kappa$ with the Gaussian follow-up's starts and bounds. The conditional Poisson Hessian is $H_{uu}=Q + \operatorname{diag}(\widehat\mu)$, where $\widehat\mu_i=400\exp(\widehat u_i)$. Rust finds $\widehat u$ with sparse Newton solves and differentiates the Laplace adjustment using the selected inverse. To account for movement of the conditional mode, it solves $H_{uu}w=\tfrac12\operatorname{diag}(H_{uu}^{-1})\odot\widehat\mu$. The mode's contribution to the score for $\theta_j$ is $-w^\mathsf{T}(\partial Q/\partial\theta_j)\widehat u$. [Rust Poisson evaluator](src/spde/poisson.rs) · [TMB count likelihood](spde_gaussian_kappa_tmb.cpp)
+
+TMB reports $\kappa$ via `ADREPORT(kappa)` and calculates its uncertainty with `sdreport()`. Rust forms a two-by-two observed Hessian $H_\theta$ from central differences of its marginal gradient and inverts it for $V_\theta=H_\theta^{-1}$. For the reported $\kappa=\exp(\theta_2)$, the delta-method standard error is
+
+$$
+\operatorname{SE}(\widehat\kappa)=\widehat\kappa\sqrt{(V_\theta)_{22}}.
+$$
+
+The reporting function depends only on the outer parameters, so TMB's generalized delta method uses the fixed-parameter covariance for this calculation. Inverting the joint information matrix carries the uncertainty from estimating $\tau$ alongside $\kappa$. [Rust delta interface](benchmark_spde_poisson_rust.R) · [TMB `sdreport()` documentation](https://search.r-project.org/CRAN/refmans/TMB/help/sdreport.html)
+
+```{r}
+#| echo: false
+#| label: simulated-spde-kappa-poisson
+poisson_kappa_fit <- spde_kappa_read("poisson", "fits")
+poisson_kappa_checks <- spde_kappa_read("poisson", "agreement")
+poisson_kappa_delta <- spde_kappa_read("poisson", "boundary_delta")
+poisson_kappa_profile <- spde_kappa_read("poisson", "profile")
+poisson_kappa_interval <- spde_kappa_read("poisson", "profile_interval")
+poisson_kappa_profile_tmb <- spde_kappa_read("poisson", "profile_tmb_check")
+stopifnot(nrow(poisson_kappa_fit) == 2L, all(poisson_kappa_fit$effects == 40000L),
+          all(poisson_kappa_fit$optimizer_code == 0L),
+          all(poisson_kappa_fit$bound_active),
+          all(poisson_kappa_fit$max_projected_gradient < 1e-4),
+          all(poisson_kappa_fit$inner_max_abs_gradient < 1e-4),
+          all(poisson_kappa_fit$inner_eigenvalue_lower_bound > 0),
+          all(poisson_kappa_fit$min_outer_eigenvalue > 0),
+          nrow(poisson_kappa_delta) == 3L,
+          all(is.finite(poisson_kappa_delta$kappa_se)),
+          abs(diff(poisson_kappa_delta$kappa_se[1:2])) < 1e-8,
+          diff(range(poisson_kappa_delta$kappa_se)) / max(poisson_kappa_delta$kappa_se) < 0.005,
+          poisson_kappa_interval$profile_lower_at_bound,
+          !poisson_kappa_interval$profile_upper_at_bound,
+          all(abs(poisson_kappa_profile$score_log_tau) < 1e-4),
+          abs(poisson_kappa_interval$upper_delta_nll - poisson_kappa_interval$profile_nll_cutoff) < 1e-4,
+          nrow(poisson_kappa_profile_tmb) == 2L,
+          all(abs(sort(poisson_kappa_profile_tmb$kappa) -
+                    c(poisson_kappa_interval$kappa_profile_lower, poisson_kappa_interval$kappa_profile_upper)) < 1e-4),
+          all(abs(poisson_kappa_profile_tmb$score_log_tau_tmb) < 1e-4),
+          all(abs(poisson_kappa_profile_tmb$delta_nll_difference_tmb_minus_rust) < 1e-6))
+poisson_kappa_display <- dplyr::select(poisson_kappa_delta, method, tau, kappa, log_kappa_se, kappa_se)
+gt::gt(poisson_kappa_display) |>
+  gt::tab_caption("Poisson endpoint and delta-method diagnostics at the same fitted vector") |>
+  gt::cols_label(method = "Method", tau = "Estimated τ", kappa = "Estimated κ", log_kappa_se = "SE(log κ)",
+                 kappa_se = "SE(κ)") |>
+  gt::fmt_number(columns = -method, decimals = 6)
+```
+
+Both fits reach the lower $\kappa$ bound. The positive score in the $\log\kappa$ direction means that moving into the feasible region increases the negative log likelihood. The largest projected score was `r formatC(max(poisson_kappa_fit$max_projected_gradient), digits = 2, format = "e")`, and both conditional and outer Hessians were positive definite. Across common trial and fitted vectors the largest Rust–TMB differences were `r formatC(max(poisson_kappa_checks$objective_difference), digits = 2, format = "e")` for the marginal objective, `r formatC(max(poisson_kappa_checks$gradient_difference), digits = 2, format = "e")` for a marginal gradient entry, and `r formatC(max(poisson_kappa_checks$mode_difference), digits = 2, format = "e")` for an entry of the conditional mode. [Poisson fit checks](results/spde_40000_kappa_poisson_fits.csv) · [Pointwise comparison](results/spde_40000_kappa_poisson_agreement.csv)
+
+The table checks the delta calculation at the common fitted vector. Rust and `sdreport()` give the same standard error with the observed Rust marginal Hessian. TMB's default `sdreport()` calculates its own Hessian and gives almost the same standard error. An active bound violates the normal approximation behind a Wald interval. To summarize uncertainty over the search range, the Rust profile refits $\tau$ at each $\kappa$. The profile reaches the lower bound of `r formatC(poisson_kappa_interval$kappa_profile_lower, digits = 2, format = "f")` and crosses the nominal 95% likelihood cutoff at `r formatC(poisson_kappa_interval$kappa_profile_upper, digits = 2, format = "f")`. The nominal cutoff uses a one-degree-of-freedom chi-square reference and serves as a measure of likelihood support at this boundary. TMB's reevaluation at the profile endpoints agrees on the likelihood change to `r formatC(max(abs(poisson_kappa_profile_tmb$delta_nll_difference_tmb_minus_rust)), digits = 2, format = "e")`. [Delta-method check](results/spde_40000_kappa_poisson_boundary_delta.csv) · [Profile values](results/spde_40000_kappa_poisson_profile.csv) · [TMB endpoint checks](results/spde_40000_kappa_poisson_profile_tmb_check.csv)
+
+```{r}
+#| echo: false
+#| label: fig-spde-poisson-kappa-profile
+#| fig-cap: "Poisson Laplace likelihood profile for kappa after refitting tau"
+#| fig-alt: "Profile for kappa on the log scale. The minimum is at the lower search bound. The curve rises toward the nominal 95 percent likelihood cutoff."
+#| fig-width: 7.8
+#| fig-height: 4.4
+ggplot2::ggplot(subset(poisson_kappa_profile, delta_nll <= 4.5), ggplot2::aes(kappa, delta_nll)) +
+  ggplot2::geom_hline(yintercept = poisson_kappa_interval$profile_nll_cutoff,
+                       colour = "#737373", linetype = "dashed") +
+  ggplot2::geom_vline(xintercept = poisson_kappa_interval$kappa_profile_upper,
+                      colour = "#737373", linetype = "dotted") +
+  ggplot2::geom_line(colour = "#145683", linewidth = 0.9) +
+  ggplot2::geom_point(colour = "#145683", size = 1.7) +
+  ggplot2::scale_x_log10() +
+  ggplot2::labs(x = expression(kappa), y = "Increase in negative log likelihood") +
+  ggthemes::theme_few(base_size = 12)
+```
+
+#### Poisson SPDE on a larger domain {#poisson-spde-on-a-larger-domain}
+
+The follow-up expands the square from $1\times1$ to $4\times4$ while keeping the 200 × 200 interior grid. The spacing increases from $1/201$ to $4/201$. The same finite-difference operator uses the new spacing, and the field is again zero at the boundary. The longer side shifts the low-frequency eigenvalues of $-\Delta$ down by a factor of 16. This gives $\kappa^2$ more influence on the modes that describe broad spatial variation. The 40,000 observation sites now cover 16 times the area.
+
+The simulation keeps true $(\tau,\kappa)=(0.7,3)$, exposure 400, and the random seeds from the unit-square experiment. Each engine fits the same resulting count data, uses a zero latent field initially, and starts from $(\tau,\kappa)=(1.2,3)$. The bounds stay $[0.02,20]$ for $\tau$ and $[0.05,100]$ for $\kappa$. Rust computes the marginal Hessian for its delta-method SE from finite differences of its analytic marginal gradient. TMB uses its default `sdreport()` Hessian and `ADREPORT(kappa)`. Each engine calculates its profile independently by refitting $\tau$ across values of $\kappa$. The profile searches use a common center, the mean of the first pair of fitted log-scale vectors. The nominal 95% cutoff is an increase of $\chi^2_{1,0.95}/2$ in marginal negative log likelihood.
+
+```{r}
+#| echo: false
+#| label: simulated-spde-poisson-domain4
+wide_spde_read <- function(table) spde_kappa_read("poisson_domain4", table)
+wide_spde_fit <- wide_spde_read("fits")
+wide_spde_eval <- wide_spde_read("evaluations")
+wide_spde_agreement <- wide_spde_read("agreement")
+wide_spde_uncertainty <- wide_spde_read("uncertainty") |>
+  dplyr::filter(method %in% c("Rust sparse", "TMB sdreport")) |>
+  dplyr::mutate(engine = ifelse(method == "TMB sdreport", "TMB", method))
+wide_spde_profile <- wide_spde_read("profile")
+wide_spde_interval <- wide_spde_read("profile_interval")
+wide_spde_order <- c("Rust sparse", "TMB")
+stopifnot(nrow(wide_spde_fit) == 6L, nrow(wide_spde_eval) == 18L,
+          nrow(wide_spde_uncertainty) == 6L, all(is.finite(wide_spde_uncertainty$kappa_se)),
+          all(wide_spde_fit$domain_side == 4), all(wide_spde_fit$effects == 40000L),
+          all(abs(wide_spde_fit$grid_spacing - 4 / 201) < 1e-12),
+          all(with(wide_spde_fit, table(engine, trial)) == 1L),
+          all(wide_spde_fit$optimizer_code == 0L),
+          all(!wide_spde_fit$bound_active),
+          all(wide_spde_fit$max_projected_gradient < 1e-4),
+          all(wide_spde_fit$inner_max_abs_gradient < 1e-4),
+          all(wide_spde_fit$inner_eigenvalue_lower_bound > 0),
+          all(wide_spde_fit$min_outer_eigenvalue > 0),
+          all(abs(wide_spde_profile$score_log_tau) < 1e-4),
+          all(!wide_spde_interval$profile_lower_at_bound), all(!wide_spde_interval$profile_upper_at_bound),
+          all(wide_spde_interval$kappa_profile_lower < 3), all(wide_spde_interval$kappa_profile_upper > 3),
+          all(abs(wide_spde_interval$lower_delta_nll - wide_spde_interval$profile_nll_cutoff) < 1e-4),
+          all(abs(wide_spde_interval$upper_delta_nll - wide_spde_interval$profile_nll_cutoff) < 1e-4),
+          setequal(wide_spde_interval$engine, wide_spde_order), nrow(wide_spde_interval) == 2L)
+wide_spde_estimates <- wide_spde_uncertainty |>
+  dplyr::group_by(engine) |>
+  dplyr::summarise(tau = median(tau), kappa = median(kappa), kappa_se = median(kappa_se), .groups = "drop") |>
+  dplyr::left_join(dplyr::select(wide_spde_interval, engine, kappa_profile_lower, kappa_profile_upper),
+                   by = "engine") |>
+  dplyr::arrange(match(engine, wide_spde_order))
+gt::gt(wide_spde_estimates) |>
+  gt::tab_caption("Poisson scale estimates, delta-method SEs, and likelihood profiles on the 4 × 4 domain") |>
+  gt::cols_label(engine = "Engine", tau = "Estimated τ", kappa = "Estimated κ", kappa_se = "SE(κ)",
+                 kappa_profile_lower = "95% profile lower", kappa_profile_upper = "95% profile upper") |>
+  gt::fmt_number(columns = -engine, decimals = 5)
+```
+
+The unit-square fit reached the lower bound of `r formatC(poisson_kappa_interval$kappa_profile_lower, digits = 2, format = "f")`, with the upper profile crossing at `r formatC(poisson_kappa_interval$kappa_profile_upper, digits = 2, format = "f")`. On the larger square, both profile intervals lie inside the search bounds and contain the simulated value $\kappa=3$. The two standard errors differ by `r formatC(diff(range(wide_spde_estimates$kappa_se)), digits = 2, format = "e")`. The tighter likelihood profile supports better identification on the larger square in this seeded simulation. [Fit diagnostics](results/spde_40000_kappa_poisson_domain4_fits.csv) · [Standard errors](results/spde_40000_kappa_poisson_domain4_uncertainty.csv) · [Profile intervals](results/spde_40000_kappa_poisson_domain4_profile_interval.csv)
+
+Both conditional and outer Hessians were positive definite. The largest projected score at a refit endpoint was `r formatC(max(wide_spde_fit$max_projected_gradient), digits = 2, format = "e")`. At the common parameter vectors the largest differences between Rust and TMB were `r formatC(max(wide_spde_agreement$objective_difference), digits = 2, format = "e")` for the marginal objective, `r formatC(max(wide_spde_agreement$gradient_difference), digits = 2, format = "e")` for a score entry, and `r formatC(max(wide_spde_agreement$mode_difference), digits = 2, format = "e")` for a conditional mode entry. The independently profiled limits agree to `r formatC(max(diff(range(wide_spde_estimates$kappa_profile_lower)), diff(range(wide_spde_estimates$kappa_profile_upper))), digits = 2, format = "e")` in $\kappa$. [Pointwise checks](results/spde_40000_kappa_poisson_domain4_agreement.csv) · [Profile log](results/spde_40000_kappa_poisson_domain4_profile.log)
+
+```{r}
+#| echo: false
+#| label: fig-spde-poisson-domain4-kappa-profile
+#| fig-cap: "Poisson likelihood profiles for kappa on the unit square and the 4 × 4 domain"
+#| fig-alt: "The unit-square Poisson profile rises slowly from the lower bound. On the larger square it has an interior minimum and crosses the nominal 95 percent cutoff on both sides. The TMB profile points align with the Rust profile on the larger square."
+#| fig-width: 7.8
+#| fig-height: 4.4
+wide_spde_lines <- dplyr::bind_rows(
+  dplyr::mutate(poisson_kappa_profile, domain = "1 × 1, Rust"),
+  dplyr::mutate(subset(wide_spde_profile, engine == "Rust sparse"), domain = "4 × 4, Rust")
+)
+ggplot2::ggplot(subset(wide_spde_lines, delta_nll <= 4.5), ggplot2::aes(kappa, delta_nll)) +
+  ggplot2::geom_hline(yintercept = poisson_kappa_interval$profile_nll_cutoff,
+                       colour = "#737373", linetype = "dashed") +
+  ggplot2::geom_line(ggplot2::aes(colour = domain, linetype = domain), linewidth = 0.9) +
+  ggplot2::geom_point(data = subset(wide_spde_profile, engine == "TMB" & delta_nll <= 4.5),
+                       ggplot2::aes(colour = "4 × 4, TMB"), shape = 1, size = 1.8) +
+  ggplot2::scale_colour_manual(values = c("1 × 1, Rust" = "#925020", "4 × 4, Rust" = "#145683",
+                                          "4 × 4, TMB" = "#303030"), name = NULL) +
+  ggplot2::scale_linetype_manual(values = c("1 × 1, Rust" = "dotdash", "4 × 4, Rust" = "solid"),
+                                  guide = "none") +
+  ggplot2::scale_x_log10() +
+  ggplot2::labs(x = expression(kappa), y = "Increase in negative log likelihood") +
+  ggthemes::theme_few(base_size = 12) +
+  ggplot2::theme(legend.position = "bottom")
+```
+
+##### Profile and optimize the Rust mode solve
+
+```{r}
+#| echo: false
+#| label: simulated-spde-poisson-domain4-stage-profile
+wide_spde_stages <- wide_spde_read("stage_profile") |>
+  dplyr::filter(phase == "PORT, polish and final Hessian") |>
+  dplyr::group_by(version) |>
+  dplyr::summarise(
+    newton_factors = sum(calls[stage == "Newton Cholesky"]),
+    final_factors = sum(calls[stage == "final Cholesky"]),
+    reused_steps = sum(calls[stage == "reused-factor accepted"]),
+    cholesky_s = sum(seconds[stage %in% c("Newton Cholesky", "final Cholesky")]),
+    inverse_s = sum(seconds[stage == "selected inverse"]),
+    native_s = sum(seconds[stage %in% c("marginal value", "marginal score")]),
+    .groups = "drop"
+  ) |>
+  dplyr::arrange(match(version, c("baseline", "mode reuse", "optimized")))
+stopifnot(all(c("baseline", "optimized") %in% wide_spde_stages$version),
+          all(wide_spde_stages$native_s > 0))
+wide_spde_stage_base <- dplyr::filter(wide_spde_stages, version == "baseline")
+wide_spde_stage_opt <- dplyr::filter(wide_spde_stages, version == "optimized")
+wide_spde_tmb_trace <- wide_spde_read("tmb_factor_profile") |>
+  dplyr::filter(phase != "Validation")
+wide_spde_factor_kernel <- wide_spde_read("factor_kernel") |>
+  dplyr::filter(effects == 40000, stage == "numeric_factor")
+stopifnot(setequal(wide_spde_factor_kernel$kernel, c("original", "row_runs")),
+          all(wide_spde_factor_kernel$max_absolute_factor_difference == 0))
+gt::gt(wide_spde_stages) |>
+  gt::tab_caption("One instrumented 40,000-effect Rust fit per version") |>
+  gt::cols_label(version = "Rust version", newton_factors = "Newton factors", final_factors = "Mode factors",
+                 reused_steps = "Reused steps", cholesky_s = "Cholesky (s)",
+                 inverse_s = "Selected inverse (s)", native_s = "Native work (s)") |>
+  gt::fmt_integer(columns = c(newton_factors, final_factors, reused_steps)) |>
+  gt::fmt_number(columns = c(cholesky_s, inverse_s, native_s), decimals = 2)
+```
+
+The baseline spent `r sprintf("%.0f%%", 100 * wide_spde_stage_base$cholesky_s / wide_spde_stage_base$native_s)` of native evaluation time factoring the latent Hessian. The factorizations covered both inner Newton steps and the final Laplace calculation at each conditional mode. The middle row uses the revised mode solve with the original Cholesky kernel. The last row also uses the revised kernel. A separate TMB trace counted `r sum(wide_spde_tmb_trace$count)` numeric updates to its CHOLMOD supernodal factor, averaging `r sprintf("%.3f", sum(wide_spde_tmb_trace$elapsed_seconds) / sum(wide_spde_tmb_trace$count))` s per update. The baseline Rust factorizations averaged `r sprintf("%.3f", wide_spde_stage_base$cholesky_s / (wide_spde_stage_base$newton_factors + wide_spde_stage_base$final_factors))` s per factor. These are diagnostic traces of one fit each, including outer polishing and the marginal Hessian. The release benchmark below measures runtimes separately. [Rust stage profile](results/spde_40000_kappa_poisson_domain4_stage_profile.csv) · [TMB factor trace](results/spde_40000_kappa_poisson_domain4_tmb_factor_profile.csv) · [TMB Newton documentation](https://search.r-project.org/CRAN/refmans/TMB/html/newton.html)
+
+Rust now tries the previous Cholesky factor as the curvature for an inner Newton correction. The trial must decrease the conditional joint objective and reduce the maximum conditional score by at least half or reach the convergence tolerance. If that check fails, Rust factors the Hessian at the current iterate and tries a fresh Newton step. To compare nearly equal objectives, the line search computes the loss change directly. For an increment $d$, joint-objective gradient $g$, prior precision $Q$, and current Poisson means $\mu_i$, the change is
+
+$$
+g^\mathsf{T}d + \tfrac12 d^\mathsf{T}Qd + \sum_i \mu_i\{\exp(d_i)-1-d_i\}.
+$$
+
+After convergence Rust factors the Hessian at the final mode for the Laplace log determinant and its gradient. In the trace, the Newton factor count drops from `r wide_spde_stage_base$newton_factors` to `r wide_spde_stage_opt$newton_factors`. The sparse Cholesky kernel also updates contiguous filled rows as slices, which allows the compiler to vectorize those updates. In an isolated 40,000-effect kernel test, median factorization time fell from `r sprintf("%.3f", wide_spde_factor_kernel$median_seconds[wide_spde_factor_kernel$kernel == "original"])` s to `r sprintf("%.3f", wide_spde_factor_kernel$median_seconds[wide_spde_factor_kernel$kernel == "row_runs"])` s with identical numeric factors. [Rust mode solve](src/spde/poisson.rs) · [Numeric Cholesky](src/spde/sparse_factor.rs) · [Kernel trials](results/spde_40000_kappa_poisson_domain4_factor_kernel.csv)
+
+##### Profile and optimize Takahashi selected inversion {#optimize-takahashi-selected-inversion}
+
+After the changes to the mode solve and Cholesky factorization, the selected inverse accounted for `r sprintf("%.0f%%", 100 * wide_spde_stage_opt$inverse_s / wide_spde_stage_opt$native_s)` of the native work in one instrumented fit. Write $H_{uu}=LL^\mathsf{T}$ and $Z=H_{uu}^{-1}$. If $R$ contains the rows below the diagonal in filled column $i$ of $L$, the Takahashi update is
+
+$$
+Z_{R,i}=-Z_{R,R}\frac{L_{R,i}}{L_{ii}},
+\qquad
+Z_{ii}=\frac{1}{L_{ii}^2}-\frac{L_{R,i}^\mathsf{T}Z_{R,i}}{L_{ii}}.
+$$
+
+The factor's filled pattern contains all entries of $Z_{R,R}$ needed by this update. Rust visits columns in reverse order so those entries are already available. The off-diagonal lookup matches sorted row indices in the current Cholesky column against those in the stored inverse column. [Rust selected inverse](src/spde/selected_inverse.rs) · [Lin et al. on selected inversion](https://math.berkeley.edu/~linlin/publications/selinv.pdf)
+
+```{r}
+#| echo: false
+#| label: simulated-spde-poisson-domain4-inverse-structure
+wide_spde_inverse_structure <- wide_spde_read("selected_inverse_structure")
+wide_spde_short_runs <- c("pairs_run_1", "pairs_run_2_to_3", "pairs_run_4_to_7")
+stopifnot(nrow(wide_spde_inverse_structure) == 1L,
+          wide_spde_inverse_structure$side == 200,
+          wide_spde_inverse_structure$pair_updates > 0,
+          all(wide_spde_short_runs %in% names(wide_spde_inverse_structure)))
+wide_spde_long_run_share <- 1 - sum(unlist(wide_spde_inverse_structure[wide_spde_short_runs])) /
+  wide_spde_inverse_structure$pair_updates
+```
+
+One selected inversion on the 200 × 200 grid accumulates contributions from `r format(wide_spde_inverse_structure$pair_updates, big.mark = ",", scientific = FALSE)` off-diagonal pairs. The original merge also advances past `r format(wide_spde_inverse_structure$cursor_skips, big.mark = ",", scientific = FALSE)` intervening rows. About `r sprintf("%.1f%%", 100 * wide_spde_long_run_share)` of the pairs belong to runs of eight or more consecutive source positions. These runs let Rust apply multiple updates after matching the row indices for a run. [Filled-pattern diagnostic](results/spde_40000_kappa_poisson_domain4_selected_inverse_structure.csv)
+
+On macOS, Rust also groups consecutive columns with the same trailing rows below their diagonal block into a supernode. For a column block $B$, let $U=L_{B,B}$, let $R$ be its common trailing rows, and let $W=L_{R,B}U^{-1}$. The block equations are
+
+$$
+Z_{R,B}=-Z_{R,R}W,
+\qquad
+Z_{B,B}=U^{-\mathsf{T}}U^{-1}-W^\mathsf{T}Z_{R,B}.
+$$
+
+The block path packs the needed factor entries and the known lower triangle of $Z_{R,R}$ into reusable work buffers. It uses block widths from 8 to 1,024 columns and up to 1,024 trailing rows. Accelerate BLAS performs the triangular solves and matrix products, and Rust writes the results back to the sparse inverse. Column-by-column updates use slices where the row indices match over a run. On long runs, four independent accumulators allow vector operations in the dot product. This column path also provides the implementation on systems without Accelerate. [Block selected inverse](src/spde/selected_inverse/supernodes.rs) · [Column selected inverse](src/spde/selected_inverse.rs)
+
+```{r}
+#| echo: false
+#| label: simulated-spde-poisson-domain4-inverse-profiling
+wide_spde_inverse_kernel <- wide_spde_read("selected_inverse_kernel") |>
+  dplyr::filter(side == 200)
+wide_spde_inverse_stage <- wide_spde_read("selected_inverse_stage") |>
+  dplyr::filter(phase == "PORT, polish and final Hessian") |>
+  dplyr::group_by(version) |>
+  dplyr::summarise(
+    inverse_calls = sum(calls[stage == "selected inverse"]),
+    inverse_seconds = sum(seconds[stage == "selected inverse"]),
+    factor_seconds = sum(seconds[stage %in% c("Newton Cholesky", "final Cholesky")]),
+    native_seconds = sum(seconds[stage %in% c("marginal value", "marginal score")]),
+    .groups = "drop"
+  )
+stopifnot(setequal(wide_spde_inverse_kernel$kernel, c("baseline", "optimized")),
+          all(with(wide_spde_inverse_kernel, table(kernel, trial)) == 1L),
+          all(wide_spde_inverse_kernel$seconds > 0),
+          all(wide_spde_inverse_kernel$selected_entries == wide_spde_inverse_structure$selected_entries),
+          all(wide_spde_inverse_kernel$max_abs_difference < 1e-11),
+          setequal(wide_spde_inverse_stage$version,
+                   c("before selected inverse optimization", "supernodal selected inverse")),
+          all(wide_spde_inverse_stage$inverse_calls > 0),
+          all(wide_spde_inverse_stage$inverse_seconds > 0),
+          all(wide_spde_inverse_stage$native_seconds >= wide_spde_inverse_stage$inverse_seconds))
+wide_spde_inverse_medians <- with(wide_spde_inverse_kernel, tapply(seconds, kernel, median))
+wide_spde_inverse_stage_before <- dplyr::filter(wide_spde_inverse_stage, version == "before selected inverse optimization")
+wide_spde_inverse_stage_after <- dplyr::filter(wide_spde_inverse_stage, version == "supernodal selected inverse")
+```
+
+The paired kernel test alternates the original and revised kernels on the same fitted Cholesky factor. Median selected-inverse time fell from `r sprintf("%.3f", wide_spde_inverse_medians[["baseline"]])` s to `r sprintf("%.3f", wide_spde_inverse_medians[["optimized"]])` s, including block detection and packing. The revised operations change the order of floating-point additions. The maximum absolute difference across selected entries was `r formatC(max(wide_spde_inverse_kernel$max_abs_difference), digits = 2, format = "e")`. [Paired kernel trials](results/spde_40000_kappa_poisson_domain4_selected_inverse_kernel.csv)
+
+In the instrumented fit, which includes Newton polishing and the final outer Hessian, selected inversion took `r sprintf("%.2f", wide_spde_inverse_stage_before$inverse_seconds)` s across `r wide_spde_inverse_stage_before$inverse_calls` calls before the revision and `r sprintf("%.2f", wide_spde_inverse_stage_after$inverse_seconds)` s across `r wide_spde_inverse_stage_after$inverse_calls` calls after it. Its share of native evaluation time changed from `r sprintf("%.0f%%", 100 * wide_spde_inverse_stage_before$inverse_seconds / wide_spde_inverse_stage_before$native_seconds)` to `r sprintf("%.0f%%", 100 * wide_spde_inverse_stage_after$inverse_seconds / wide_spde_inverse_stage_after$native_seconds)`. Numeric Cholesky accounts for `r sprintf("%.0f%%", 100 * wide_spde_inverse_stage_after$factor_seconds / wide_spde_inverse_stage_after$native_seconds)` of native evaluation time in the revised fit. [Instrumented fit stages](results/spde_40000_kappa_poisson_domain4_selected_inverse_stage.csv)
+
+##### Optimize sparse Cholesky with supernodes {#optimize-supernodal-cholesky}
+
+After the Takahashi update, factoring the conditional Hessian was the largest share of the profiled Rust fit. The next change groups the columns of the Cholesky factor into exact supernodes. These are consecutive columns with a dense diagonal block and a shared set of rows below it. Here $B$ denotes the current block, $R$ its common trailing rows, and $P=B\cup R$. The factorization forms the panel $F_{P,B}$ by subtracting updates from previously factored columns $C$. It then factors the square diagonal block and solves for the rectangular part.
+
+$$
+F_{P,B} = H_{P,B} - \sum_C L_{P,C}L_{B,C}^{\mathsf T},
+\quad L_{B,B}L_{B,B}^{\mathsf T}=F_{B,B},
+\quad L_{R,B}L_{B,B}^{\mathsf T}=F_{R,B}.
+$$
+
+Symbolic analysis records the shared rows of each supernode and how updates from earlier blocks map into its panel. During numeric factorization, Rust packs the overlapping rows, applies the larger updates with dense matrix multiplication, and uses scalar arithmetic for small updates. Accelerate supplies the dense operations on macOS. The block path uses panels at least eight columns wide with limits on panel sizes and metadata. The column-wise factorization handles other panels and provides a portable path. Both write the same sorted sparse columns used by the conditional solve and selected inverse. [Sparse factorization](src/spde/sparse_factor.rs) · [Supernodal numeric kernel](src/spde/sparse_factor/supernodes.rs) · [Chen et al. on supernodal Cholesky](https://people.clas.ufl.edu/hager/files/cholmod_alg.pdf)
+
+```{r}
+#| echo: false
+#| label: simulated-spde-poisson-domain4-supernodal-cholesky
+wide_spde_supernodal_kernel <- wide_spde_read("supernodal_cholesky_kernel") |>
+  dplyr::filter(effects == 40000L)
+wide_spde_supernodal_stage <- wide_spde_read("supernodal_cholesky_stage") |>
+  dplyr::filter(phase == "PORT, polish and final Hessian") |>
+  dplyr::group_by(version) |>
+  dplyr::summarise(
+    factor_calls = sum(calls[stage %in% c("Newton Cholesky", "final Cholesky")]),
+    factor_seconds = sum(seconds[stage %in% c("Newton Cholesky", "final Cholesky")]),
+    inverse_seconds = sum(seconds[stage == "selected inverse"]),
+    native_seconds = sum(seconds[stage %in% c("marginal value", "marginal score")]),
+    .groups = "drop"
+  )
+wide_spde_supernodal_versions <- c("before supernodal Cholesky", "after supernodal Cholesky")
+stopifnot(setequal(wide_spde_supernodal_kernel$kernel, c("columnwise", "supernodal")),
+          all(with(wide_spde_supernodal_kernel, table(kernel, trial)) == 1L),
+          all(wide_spde_supernodal_kernel$symbolic_seconds > 0),
+          all(wide_spde_supernodal_kernel$numeric_seconds > 0),
+          all(wide_spde_supernodal_kernel$factor_slots == wide_spde_inverse_structure$selected_entries),
+          all(wide_spde_supernodal_kernel$relative_l2_factor_difference < 1e-10),
+          all(wide_spde_supernodal_kernel$relative_inf_residual < 1e-10),
+          all(abs(wide_spde_supernodal_kernel$logdet_difference) < 1e-7),
+          setequal(wide_spde_supernodal_stage$version, wide_spde_supernodal_versions),
+          all(wide_spde_supernodal_stage$factor_calls > 0),
+          all(wide_spde_supernodal_stage$factor_seconds > 0),
+          all(wide_spde_supernodal_stage$native_seconds >= wide_spde_supernodal_stage$factor_seconds))
+wide_spde_supernodal_times <- wide_spde_supernodal_kernel |>
+  dplyr::group_by(kernel) |>
+  dplyr::summarise(symbolic_s = median(symbolic_seconds), numeric_ms = 1000 * median(numeric_seconds),
+                   .groups = "drop") |>
+  dplyr::arrange(match(kernel, c("columnwise", "supernodal"))) |>
+  dplyr::mutate(kernel = c("Column-wise", "Supernodal"))
+wide_spde_supernodal_stage_before <-
+  dplyr::filter(wide_spde_supernodal_stage, version == wide_spde_supernodal_versions[1])
+wide_spde_supernodal_stage_after <-
+  dplyr::filter(wide_spde_supernodal_stage, version == wide_spde_supernodal_versions[2])
+gt::gt(wide_spde_supernodal_times) |>
+  gt::tab_caption("Paired Cholesky factorization times on the same fitted conditional Hessian") |>
+  gt::cols_label(kernel = "Rust kernel", symbolic_s = "Symbolic setup (s)", numeric_ms = "Numeric factor (ms)") |>
+  gt::fmt_number(columns = c(symbolic_s, numeric_ms), decimals = 3)
+```
+
+The paired test uses `r length(unique(wide_spde_supernodal_kernel$trial))` trials on the same fitted Hessian. It reports setup separately because the symbolic pattern serves many numeric factorizations. The relative difference across stored factor entries was `r formatC(max(wide_spde_supernodal_kernel$relative_l2_factor_difference), digits = 2, format = "e")`. The largest absolute difference between solutions was `r formatC(max(wide_spde_supernodal_kernel$max_abs_solve_difference), digits = 2, format = "e")`, and the largest scaled solve residual was `r formatC(max(wide_spde_supernodal_kernel$relative_inf_residual), digits = 2, format = "e")`. The absolute log determinant difference was `r formatC(max(abs(wide_spde_supernodal_kernel$logdet_difference)), digits = 2, format = "e")`. [Paired Cholesky trials](results/spde_40000_kappa_poisson_domain4_supernodal_cholesky_kernel.csv)
+
+During the instrumented fit, polishing, and final outer Hessian, numeric Cholesky took `r sprintf("%.2f", wide_spde_supernodal_stage_before$factor_seconds)` s in `r wide_spde_supernodal_stage_before$factor_calls` calls before the change and `r sprintf("%.2f", wide_spde_supernodal_stage_after$factor_seconds)` s in `r wide_spde_supernodal_stage_after$factor_calls` calls afterward. In the revised fit, it accounted for `r sprintf("%.0f%%", 100 * wide_spde_supernodal_stage_after$factor_seconds / wide_spde_supernodal_stage_after$native_seconds)` of native evaluation time, and selected inversion accounted for `r sprintf("%.0f%%", 100 * wide_spde_supernodal_stage_after$inverse_seconds / wide_spde_supernodal_stage_after$native_seconds)`. [Instrumented Cholesky stages](results/spde_40000_kappa_poisson_domain4_supernodal_cholesky_stage.csv)
+
+```{r}
+#| echo: false
+#| label: simulated-spde-poisson-domain4-timing
+wide_spde_read_archive <- function(archive, table) {
+  read.csv(file.path("results", paste0("spde_40000_kappa_poisson_domain4_", archive),
+                     paste0("spde_40000_kappa_poisson_domain4_", table, ".csv")))
+}
+wide_spde_timing_summary <- function(evaluations, fits, intervals) {
+  evaluations |>
+    dplyr::group_by(engine, operation) |>
+    dplyr::summarise(milliseconds = median(milliseconds), .groups = "drop") |>
+    tidyr::pivot_wider(names_from = operation, values_from = milliseconds) |>
+    dplyr::left_join(
+      fits |>
+        dplyr::group_by(engine) |>
+        dplyr::summarise(refit_s = median(total_seconds), se_s = median(uncertainty_total_seconds),
+                         .groups = "drop"),
+      by = "engine"
+    ) |>
+    dplyr::left_join(dplyr::select(intervals, engine, profile_seconds), by = "engine")
+}
+wide_spde_baseline_fit <- wide_spde_read_archive("baseline", "fits")
+wide_spde_baseline_interval <- wide_spde_read_archive("baseline", "profile_interval")
+wide_spde_reuse_fit <- wide_spde_read_archive("factor_reuse", "fits")
+wide_spde_reuse_interval <- wide_spde_read_archive("factor_reuse", "profile_interval")
+wide_spde_inverse_fit <- wide_spde_read_archive("selected_inverse", "fits")
+wide_spde_inverse_interval <- wide_spde_read_archive("selected_inverse", "profile_interval")
+wide_spde_inverse_uncertainty <- dplyr::filter(wide_spde_read_archive("selected_inverse", "uncertainty"),
+                                              method == "Rust sparse")
+wide_spde_opt_estimate <- dplyr::filter(wide_spde_estimates, engine == "Rust sparse")
+wide_spde_profile_cols <- c("kappa_profile_lower", "kappa_profile_upper")
+wide_spde_profile_change <- max(abs(
+  wide_spde_opt_estimate[wide_spde_profile_cols] -
+    dplyr::filter(wide_spde_inverse_interval, engine == "Rust sparse")[wide_spde_profile_cols]
+))
+wide_spde_kappa_change <- abs(wide_spde_opt_estimate$kappa - median(wide_spde_inverse_uncertainty$kappa))
+wide_spde_se_change <- abs(wide_spde_opt_estimate$kappa_se - median(wide_spde_inverse_uncertainty$kappa_se))
+wide_spde_matched_fields <- c("effects", "domain_side", "grid_spacing", "exposure", "start_tau", "start_kappa",
+                              "tau_lower", "tau_upper", "kappa_lower", "kappa_upper")
+stopifnot(identical(unique(wide_spde_baseline_fit[wide_spde_matched_fields]),
+                    unique(wide_spde_fit[wide_spde_matched_fields])),
+          identical(unique(wide_spde_reuse_fit[wide_spde_matched_fields]),
+                    unique(wide_spde_fit[wide_spde_matched_fields])),
+          identical(unique(wide_spde_inverse_fit[wide_spde_matched_fields]),
+                    unique(wide_spde_fit[wide_spde_matched_fields])),
+          wide_spde_kappa_change < 1e-4, wide_spde_se_change < 1e-6, wide_spde_profile_change < 1e-4)
+wide_spde_timing <- dplyr::bind_rows(
+  wide_spde_timing_summary(wide_spde_read_archive("baseline", "evaluations"), wide_spde_baseline_fit,
+                           wide_spde_baseline_interval) |>
+    dplyr::filter(engine == "Rust sparse") |>
+    dplyr::mutate(engine = "Rust baseline"),
+  wide_spde_timing_summary(wide_spde_read_archive("factor_reuse", "evaluations"), wide_spde_reuse_fit,
+                           wide_spde_reuse_interval) |>
+    dplyr::filter(engine == "Rust sparse") |>
+    dplyr::mutate(engine = "Rust mode and factor reuse"),
+  wide_spde_timing_summary(wide_spde_read_archive("selected_inverse", "evaluations"), wide_spde_inverse_fit,
+                           wide_spde_inverse_interval) |>
+    dplyr::filter(engine == "Rust sparse") |>
+    dplyr::mutate(engine = "Rust block selected inverse"),
+  wide_spde_timing_summary(wide_spde_eval, wide_spde_fit, wide_spde_interval) |>
+    dplyr::mutate(engine = ifelse(engine == "Rust sparse", "Rust supernodal Cholesky", "TMB rerun"))
+) |>
+  dplyr::select(engine, objective, gradient, hessian, refit_s, se_s, profile_seconds)
+wide_spde_refit_time <- setNames(wide_spde_timing$refit_s, wide_spde_timing$engine)
+gt::gt(wide_spde_timing) |>
+  gt::tab_caption("Poisson Laplace times across Rust implementations and TMB on the 4 × 4 domain") |>
+  gt::cols_label(engine = "Engine", objective = "Objective (ms)", gradient = "Gradient (ms)",
+                 hessian = "Hessian (ms)", refit_s = "Total refit (s)", se_s = "SE with Hessian (s)",
+                 profile_seconds = "Profile (s)") |>
+  gt::fmt_number(columns = -engine, decimals = 3)
+```
+
+The supernodal Cholesky revision takes `r sprintf("%.0f%%", 100 * wide_spde_refit_time[["Rust supernodal Cholesky"]] / wide_spde_refit_time[["Rust block selected inverse"]])` of the preceding Rust refit time and `r sprintf("%.0f%%", 100 * wide_spde_refit_time[["Rust supernodal Cholesky"]] / wide_spde_refit_time[["TMB rerun"]])` of the TMB rerun time. Evaluation and refit times are medians of three single-threaded trials with alternating engine order. Each evaluation batch starts with a reset latent field and uses the same two trial vectors. Total refit includes the bounded optimization, Newton polishing, and the final outer Hessian. Near the optimum, the marginal objective changes by about the size of its rounding error. Both engines use a common rounding allowance of about $2\times10^{-8}$ in the objective and require the maximum projected score to decrease before accepting an outer Newton step. [Baseline trials](results/spde_40000_kappa_poisson_domain4_baseline/spde_40000_kappa_poisson_domain4_fits.csv) · [Mode and factor reuse trials](results/spde_40000_kappa_poisson_domain4_factor_reuse/spde_40000_kappa_poisson_domain4_fits.csv) · [Selected-inverse trials](results/spde_40000_kappa_poisson_domain4_selected_inverse/spde_40000_kappa_poisson_domain4_fits.csv) · [Evaluation trials](results/spde_40000_kappa_poisson_domain4_evaluations.csv) · [Refit trials](results/spde_40000_kappa_poisson_domain4_fits.csv) · [Benchmark log](results/spde_40000_kappa_poisson_domain4_benchmark.log)
+
+The SE column includes the time for the Hessian and the delta calculation. Rust reuses the final Hessian from the refit. TMB's default `sdreport()` calculates its own Hessian and also computes uncertainty for the latent effects. The profile column gives one independent serial profiling run per engine, excluding setup and file output. [Baseline profile values](results/spde_40000_kappa_poisson_domain4_baseline/spde_40000_kappa_poisson_domain4_profile.csv) · [Rerun profile values](results/spde_40000_kappa_poisson_domain4_profile.csv)
+
+Relative to the preceding Rust fit with block selected inversion, the estimated $\kappa$ changed by `r formatC(wide_spde_kappa_change, digits = 2, format = "e")`, its SE by `r formatC(wide_spde_se_change, digits = 2, format = "e")`, and either profile endpoint by at most `r formatC(wide_spde_profile_change, digits = 2, format = "e")`. [Preceding Rust uncertainty](results/spde_40000_kappa_poisson_domain4_selected_inverse/spde_40000_kappa_poisson_domain4_uncertainty.csv) · [Preceding Rust profile intervals](results/spde_40000_kappa_poisson_domain4_selected_inverse/spde_40000_kappa_poisson_domain4_profile_interval.csv)
+
+## Translate the parameter vector and array indices
+
+The reference exporter recovers TMB's mapping from 1,266 free parameters to named blocks. A map entry of zero retains the saved constant. Any positive entry points to a coordinate in the free vector. When two cells share a coordinate, they receive the same value in Rust. This preserves parameter sharing throughout estimation and differentiation.
+
+```rust
+let index = map.map_or(0, |m| m.values[i]);
+if index == 0 { T::c(value) } else { p[index - 1] }
+```
+
+[Rust parameter expansion](src/fixture.rs)
+
+The model equations below use calendar year $t$ and biological age $a$. Rust converts 1964 and age 1 to indices zero. Native input arrays retain R's column-major strides. Rust's computed stock arrays use age as the fastest index, followed by year. Its fleet arrays insert fleet between age and year.
+
+```rust
+fn stock_index(year: usize, age: usize) -> usize {
+    year * AGE + age
+}
+
+fn fleet_index(year: usize, fleet: usize, age: usize) -> usize {
+    (year * FLEET + fleet) * AGE + age
+}
+```
+
+[Rust indexing helpers](src/observations.rs)
+
+## Build the selectivity curves
+
+### Fishery and acoustic fleets
+
+The fishery and CPUE share a curve. AVO and ATS share another. The model scores the penalty for each shared curve on its lead fleet. The selectivity model starts with log coefficients, adds the increment for the year, and extends the last estimated coefficient into the older ages. At or before a fleet's start year the walk starts from its base coefficients. In later years it starts from the previous centered walk state.
+
+Let $\ell_{f,a,t}$ be the log curve after applying the increment and plateau, and let $A=15$. The annual centering subtracts the log arithmetic mean on the natural scale.
+
+$$
+m_{f,t}=\log\!\left(\frac{1}{A}\sum_{a=1}^{A}\exp(\ell_{f,a,t})\right),
+\qquad
+\ell^{*}_{f,a,t}=\ell_{f,a,t}-m_{f,t}.
+$$
+
+Code applies centering to the running walk, then constructs the realized curve. The selected settings have no separate cap beyond the plateau. After exponentiation, ages below the fleet's first selected age are zeroed. For AVO and ATS this removes age 1 from the biomass curve. ATS age 1 uses its own empirical selectivity.
+
+```rust
+let last = uncapped[n_bins - 1];
+uncapped[n_bins..].fill(last);
+uncapped[..first].fill(T::c(0.0));
+let mean = log_mean_exp(&uncapped);
+for x in &mut uncapped {
+    *x = *x - mean;
+}
+```
+
+[Rust nonparametric selectivity](src/selectivity.rs)
+
+The one-sided shape penalty uses adjacent log selectivities. Write $d_{a,t}=\ell^*_{a,t}-\ell^*_{a+1,t}$ and $[x]_+=\max(x,0)$. Positive shape weights penalize decreases in the curve and negative shape weights penalize increases.
+
+$$
+P_{\mathrm{shape},f}
+=\sum_{a,t}|\lambda_{1,f}|
+  [\operatorname{sign}(\lambda_{1,f})d_{a,t}]_+^2.
+$$
+
+Other terms penalize age curvature, changes in the realized log curve between years and the size of the raw annual increments. The base-level penalty anchors the mean of the estimated base coefficients. Each term uses the native age and year ranges. The realized random-walk term divides each squared log change by $2\sigma_f^2$ and contributes no normalizing constant.
+
+Write $c_{a,t}=\ell^*_{a+2,t}-2\ell^*_{a+1,t}+\ell^*_{a,t}$ for age curvature. The code uses three separate quantities for the deviation penalty, with the sums restricted to the ages and years for each term.
+
+$$
+P_{\mathrm{dev},f}
+  = \lambda_{2,f}\sum_{a,t}c_{a,t}^2
+  + \sum_{a,t}\frac{(\ell^*_{a,t}-\ell^*_{a,t-1})^2}{2\sigma_f^2}
+  + \lambda_{3,f}\sum_{a,t}\Delta_{f,a,t}^2,
+$$
+
+where $\Delta_{f,a,t}$ is the increment before centering. For example, the first term walks a three-age window over a single year's log curve.
+
+```rust
+for window in log_curve.windows(3) {
+    let d2 = (window[2] - window[1]) - (window[1] - window[0]);
+    output.deviation_penalty[fleet] =
+        output.deviation_penalty[fleet] + curvature_weight * square(d2);
+}
+```
+
+### Bottom-trawl survey
+
+BTS uses a logistic curve with annual deviations on slope and inflection. The argument uses the age-bin midpoint $a+0.5$. With $b_t=\exp(b_0+\delta^b_t)$ and $a_{50,t}=a_{50,0}\exp(\delta^a_t)$, the curve for ages 2 and older is
+
+$$
+s_{\mathrm{BTS},a,t}=\frac{1}{1+\exp[-b_t(a+0.5-a_{50,t})]}.
+$$
+
+Age 1 takes a separate value, $\exp(\gamma_0\exp(\delta^{(1)}_t))$. The penalties use first differences of realized log selectivity over ages 3 through 14 and first differences of the separate age-1 deviation. Scoring starts after the 1982 base year.
+
+```rust
+let slope = (log_slope + slope_dev.at(&[0, fleet, 0, year])).exp();
+let inflection = base_inflection * inflection_dev.at(&[0, fleet, 0, year]).exp();
+let age_one_dev = inflection_dev.at(&[1, fleet, 0, year]);
+let begin = offset(year, fleet);
+output.values[begin] = (base_log_age_one * age_one_dev.exp()).exp();
+```
+
+[Rust BTS selectivity](src/selectivity.rs)
+
+## Move abundance forward in time
+
+Model 26.0 uses a constant mean recruitment level $\bar R$ on the natural scale. Each historical year, including the first, has its own log deviation $\eta_t$. Fishing mortality comes from annual fishing intensity scaled by the fishery selectivity curve. Total mortality is the sum of natural mortality and fishing mortality at age.
+
+$$
+R_t = \bar R\exp(\eta_t),
+\qquad
+F_{f,a,t} = \exp(\log F_{f,t})s_{f,a,t},
+\qquad
+Z_{a,t} = M_{a,t}+\sum_{f\in\mathrm{fishery}}F_{f,a,t}.
+$$
+
+```rust
+let recruits = mean_rec * rec_dev.at(&[0, year]).exp();
+result.recruitment[year] = recruits;
+```
+
+In 1964, ages 2 and older begin from the unfished equilibrium age profile with deviations $\iota_a$. For ages 2 through 14, initial abundance is
+
+$$
+N_{a,1964}=\bar R\exp\!\left(\iota_a-\sum_{j=1}^{a-1}M_{j,1964}\right).
+$$
+
+Age 15+ uses the same numerator divided by $1-\exp(-M_{15,1964})$ to account for the accumulation of older survivors. In later years, the model advances surviving fish by one age each year and retains survivors already in the plus group.
+
+$$
+\begin{aligned}
+N_{1,t}&=R_t,\\
+N_{a,t}&=N_{a-1,t-1}\exp(-Z_{a-1,t-1}), \qquad 2\leq a\leq14,\\
+N_{15+,t}&=N_{14,t-1}\exp(-Z_{14,t-1})+
+N_{15+,t-1}\exp(-Z_{15+,t-1}).
+\end{aligned}
+$$
+
+```rust
+let prior = cell - AGE - 1;
+let arriving = result.numbers[prior] * (-result.z[prior]).exp();
+if oldest {
+    arriving + result.numbers[prior + 1] * (-result.z[prior + 1]).exp()
+} else {
+    arriving
+}
+```
+
+[Rust population recurrence](src/population.rs)
+
+Total biomass uses the annual population weight schedule. Female spawning biomass uses the separate spawning weight schedule, maturity, the fraction female and survival to the spawning month. Here $m_a$ is the mature fraction, $\phi_a$ is the female fraction and $w^S_{a,t}$ is spawning weight per fish. Abundance in millions of fish times weight in kilograms per fish gives biomass in thousands of metric tons.
+
+$$
+B_t=\sum_a N_{a,t}w^P_{a,t},
+\qquad
+SSB_t=\sum_a N_{a,t}\exp(-Z_{a,t}\,3/12)\,w^S_{a,t}m_a\phi_a.
+$$
+
+```rust
+result.biomass[year] = result.biomass[year] + number * T::c(pop_weight);
+result.ssb[year] = result.ssb[year]
+    + number * (-result.z[cell] * T::c(spawn_fraction)).exp() * T::c(spawning_weight);
+```
+
+[Rust biomass calculations](src/population.rs)
+
+## Predict catches and survey indices
+
+The Baranov catch equation predicts removals in numbers at age. Fleet-specific weights convert them to the units of the observed aggregate catch. Survey abundance uses survival to the observation month $m_i$ and selectivity for that fleet. Biomass surveys multiply the resulting abundance by weight at age. The age-1 numbers index keeps numbers as its unit.
+
+$$
+C_{f,a,t}=N_{a,t}\frac{F_{f,a,t}}{Z_{a,t}}
+                    \bigl(1-\exp(-Z_{a,t})\bigr),
+\qquad
+U_{i,a}=N_{a,t_i}\exp(-Z_{a,t_i}m_i/12)s_{f_i,a,t_i}.
+$$
+
+```rust
+fn catch_at_age<T: Scalar>(pop: &Population<T>, y: usize, f: usize, a: usize) -> T {
+    let stock = stock_index(y, a);
+    let z = pop.z[stock];
+    pop.fishing[fleet_index(y, f, a)] / z * (T::c(1.0) - (-z).exp()) * pop.numbers[stock]
+}
+```
+
+[Rust catch and survey predictions](src/observations.rs)
+
+For a survey row, let $U_i$ be the appropriate total vulnerable abundance or biomass and $I_i$ the observed index. The predicted index is $\widehat I_i=q_{f_i}U_i$. The native model estimates $\log q$ for AVO, ATS biomass and CPUE. It uses an arithmetic ratio for BTS and an observation-precision-weighted log ratio for the ATS age-1 index.
+
+$$
+q_{\mathrm{BTS}}=\frac{\sum_i I_i}{\sum_i U_i},
+\qquad
+\log q_{\mathrm{ATS1}}=
+\frac{\sum_i \sigma_i^{-2}\log(I_i/U_i)}{\sum_i\sigma_i^{-2}}.
+$$
+
+```rust
+3 => (log_q_sum[f] / T::c(log_q_weight[f])).exp(),
+7 => T::c(index_sum[f]) / prediction_sum[f],
+```
+
+[Rust analytical catchability](src/observations.rs)
+
+## Score the observations
+
+The catch and ATS index terms use normal densities on the log scale. AVO and CPUE use normal densities on the original index scale. The data provide the observation standard deviations and the scale on which each is used. For a normal observation $x$ with prediction $\mu$ and standard deviation $\sigma$, the model adds
+
+$$
+\ell_{\mathrm{N}}(x,\mu,\sigma)=
+\tfrac12\left(\frac{x-\mu}{\sigma}\right)^2+
+\log\sigma+\tfrac12\log(2\pi).
+$$
+
+BTS uses the fixed covariance matrix $\Sigma$ with residual vector $r=I-\widehat I$. In this configuration the native objective uses only the quadratic term. Rust factors $\Sigma=LL^\mathsf{T}$ and computes the squared norm of the whitened residuals.
+
+$$
+\ell_{\mathrm{BTS}}=\tfrac12r^\mathsf{T}\Sigma^{-1}r
+=\tfrac12\lVert L^{-1}r\rVert^2.
+$$
+
+```rust
+let mut residual = residuals[i];
+for j in 0..i {
+    residual = residual - T::c(lower[i * n + j]) * whitened[j];
+}
+whitened[i] = residual / T::c(lower[i * n + i]);
+sum_squares = sum_squares + whitened[i] * whitened[i];
+```
+
+[Rust BTS covariance calculation](src/observations.rs)
+
+For an age-composition sample, true-age numbers come from the catch or survey calculation. The model applies the ageing error matrix, then divides by the total predicted sample abundance to obtain predicted proportions $\widehat p_{i,a}$. Let $p_{i,a}$ be the observed proportion, $n_i$ the input sample size, $\omega_f$ the fleet weight and $\epsilon=0.001$. The AFSC composition term uses the observed proportions as the reference and adds the offset to both sides of the ratio.
+
+$$
+\ell_{\mathrm{age},i}=-\omega_{f_i} n_i\sum_a (p_{i,a}+\epsilon)
+  \log\!\left(\frac{\widehat p_{i,a}+\epsilon}{p_{i,a}+\epsilon}\right).
+$$
+
+The ratios use the offset values directly. No factorial term or additional normalization enters this expression.
+
+```rust
+nll[f] = nll[f] - weights.at(&[f]) * T::c(n) * T::c(obs)
+    * ((pred + T::c(offset)) / T::c(obs)).ln();
+```
+
+[Rust age-composition score](src/observations.rs)
+
+## Assemble the objective and gradient
+
+The joint negative log likelihood combines the catch, index and composition scores with the selectivity, initial abundance and annual recruitment penalties. The initial abundance deviations and recruitment deviations each use a zero-mean Gaussian penalty with fixed standard deviation 1.0 in this fit. The objective retains the native near-zero abundance safeguard. The selected fit penalizes annual deviations directly and uses no Laplace integration.
+
+$$
+J(\theta)=
+\sum_f\left(\ell_{\mathrm{index},f}+\ell_{\mathrm{catch},f}+
+\ell_{\mathrm{age},f}+P_{\mathrm{selectivity},f}\right)
++P_{\mathrm{initial}}+P_{\mathrm{recruitment}}+P_{\mathrm{floor}}.
+$$
+
+For either set of deviations, the contribution of one deviation $x$ is
+$\log\sigma+\tfrac12\log(2\pi)+\tfrac12(x/\sigma)^2$. The annual density sums this term over all 63 years, including 1964.
+
+```rust
+let normal = |x: T| {
+    let z = x / log_sd.exp();
+    log_sd + T::c(HALF_LOG_2PI) + T::c(0.5) * z * z
+};
+```
+
+The same formulas run with either ordinary floating-point values or scalars that record operations on a tape. The tape is the sequence of additions, multiplications, and other operations between the parameters and the objective. A reverse sweep sends the derivative of the objective back through that sequence to all 1,266 parameters.
+
+```rust
+if let Some(tape) = &mut self.tape {
+    if let Some(result) = tape.evaluate(p) {
+        self.usage.replays += 1;
+        return result;
+    }
+    self.usage.rejected_replays += 1;
+}
+```
+
+The evaluator checks whether it can replay its existing tape at the new parameter vector. Replay recomputes the values and their derivatives, so a gradient changes with the parameters. If a taped branch changes, such as crossing the abundance floor, the evaluator follows the model again and records a replacement. The centering shift for selectivity is recomputed during replay, as is the sign in the absolute-value penalty.
+
+[Rust objective and gradient](src/lib.rs)
+
+## Compare Rust with Rceattle
+
+Both columns use the selected Rceattle parameter vector and the same historical inputs. These statistics compare the evaluators at common parameters.
+
+```{r}
+#| echo: false
+#| label: model26-stats
+stats <- read.csv("results/model26_comparison.csv", stringsAsFactors = FALSE)
+gt::gt(stats) |>
+  gt::tab_caption("Selected-fit statistics from the two evaluators") |>
+  gt::cols_label(quantity = "Quantity", rust = "Rust", rceattle = "Rceattle",
+                 absolute_difference = "Absolute difference") |>
+  gt::fmt_number(columns = c(rust, rceattle), rows = quantity != "Maximum absolute gradient",
+                 decimals = 6) |>
+  gt::fmt_scientific(columns = c(rust, rceattle), rows = quantity == "Maximum absolute gradient",
+                     decimals = 4) |>
+  gt::fmt_scientific(columns = absolute_difference, decimals = 2)
+```
+
+For the full-array check, Rust compares each output with the corresponding native value. The selected objective matches at 751.9895784077122. All 1,266 gradient components match within $7.01\times10^{-13}$ at that point. The perturbed vector adds $0.01\sin(j)$ to coordinate $j$ before evaluating both engines. Differences across either point remain below $3.64\times10^{-12}$ for the reported predictions.
+
+```{r}
+#| echo: false
+#| label: model26-parity
+base <- read.csv("results/model26_parity.csv", stringsAsFactors = FALSE)
+shift <- read.csv("results/model26_shifted_parity.csv", stringsAsFactors = FALSE)
+keep <- c("joint NLL", "gradient", "objective components", "N_at_age", "ssb",
+          "biomass", "sel_at_age", "catch_hat", "index_hat", "comp_hat")
+base <- base[match(keep, base$quantity), ]
+shift <- shift[match(keep, shift$quantity), ]
+stopifnot(identical(base$quantity, shift$quantity), identical(base$cells, shift$cells))
+parity <- data.frame(quantity = base$quantity, cells = base$cells,
+                     selected_fit = base$max_absolute, perturbed = shift$max_absolute)
+gt::gt(parity) |>
+  gt::tab_caption("Maximum absolute difference across all checked cells") |>
+  gt::cols_label(quantity = "Quantity", cells = "Cells checked",
+                 selected_fit = "Selected fit", perturbed = "Perturbed vector") |>
+  gt::fmt_integer(columns = cells) |>
+  gt::fmt_scientific(columns = c(selected_fit, perturbed), decimals = 2)
+```
+
+### Compare Newton and `nlminb()` refits
+
+In this earlier benchmark, both solvers started at the saved Model 26.0 parameter vector plus $0.01\sin(j)$ in coordinate $j$ and used the parameter bounds saved with the model. The Rust solver used an eight-step limit. This benchmark measures the effect of replacing finite differences with automatic differentiation to build the dense Hessian. The next section compares the adaptive solver on farther starts. [Rust Newton solver](src/refit.rs)
+
+At a parameter vector $\theta$, let $g(\theta)$ be the gradient of the joint objective. Column $j$ of the Hessian is the rate of change of the whole gradient in the direction of coordinate $j$. If $e_j$ has a one in coordinate $j$ and zeros elsewhere, then
+
+$$
+H(\theta)e_j=\left.\frac{d}{ds}g(\theta+s e_j)\right|_{s=0}.
+$$
+
+Rust computes the ordinary gradient once and saves the intermediate values and derivatives used by that calculation. To calculate a column, Rust sends a derivative of one from coordinate $j$ through the recorded operations. Then it goes through the operations in reverse to track how each contribution to the gradient changes. Workers calculate separate blocks of columns using the same saved values. The earlier finite-difference version took 2,532 gradient evaluations per Hessian, two per column.
+
+For example, take a recorded exponentiation $y=\exp(a)$. Write $\bar y=\partial F/\partial y$ for the effect of this intermediate value on the objective $F$. The dot marks a derivative in direction $e_j$. Differentiating the reverse update for $a$ gives
+
+$$
+\dot{\bar a}\mathrel{+}=y\,\dot{\bar y}+\bar y\,y\,\dot a.
+$$
+
+```rust
+Self::Unary { a, first, curvature } => {
+    adjoint[a] += first * directional_score + curvature * tangent[a];
+}
+```
+
+For the exponential, `first` stores $y$ and `curvature` stores $\bar y\,y$. The other two factors are the derivative of the reverse contribution, `directional_score`, and the derivative of the input, `tangent[a]`. The sum updates $\dot{\bar a}$.
+
+The maximum used to stabilize the selectivity log mean of exponentials is recomputed at each parameter vector. The derivative passes hold the shift fixed because it cancels from the expression for any choice of shift. Model branch conditions are checked at the current parameter vector, so the Hessian describes the model calculations selected there. [Automatic differentiation tape](src/ad.rs) · [Selectivity calculation](src/selectivity.rs)
+
+Rceattle supplies the objective and gradient to bounded `nlminb()`, which updates its own curvature approximation during the search. It then uses TMB to compute the exact Hessian at its fitted parameters. The total for each solver includes calculating and factoring its final Hessian. The refit row includes curvature work during the search. Times are medians from five paired runs with alternating solver order. Fixture loading occurs before timing. The run log records the first Rceattle Hessian and tape setup separately. [Earlier finite-difference timing trials](results/finite_difference/model26_newton_benchmark_trials.csv) · [Automatic differentiation benchmark log](results/model26_newton_benchmark.log)
+
+```{r}
+#| echo: false
+#| label: model26-newton-timing
+newton_timing <- read.csv("results/model26_newton_benchmark.csv")
+fd_timing <- read.csv("results/finite_difference/model26_newton_benchmark.csv")
+timed_stages <- c("fit_seconds", "search_hessian_seconds", "final_hessian_seconds",
+                  "final_cholesky_seconds", "total_seconds")
+newton_table <- data.frame(
+  stage = c("Refit", "Explicit search Hessians (part of refit)", "Final Hessian calculation",
+            "Final Cholesky factorization", "Refit plus final Hessian and factorization"),
+  rust_fd = as.numeric(fd_timing[fd_timing$engine == "Rust Newton", timed_stages]),
+  rust_ad = as.numeric(newton_timing[newton_timing$engine == "Rust Newton", timed_stages]),
+  rceattle = as.numeric(newton_timing[newton_timing$engine == "Rceattle nlminb", timed_stages])
+)
+gt::gt(newton_table) |>
+  gt::tab_caption("Earlier near-start solver benchmark, including the final Hessian") |>
+  gt::cols_label(stage = "Timed work", rust_fd = "Rust finite differences (s)",
+                 rust_ad = "Rust automatic differentiation (s)", rceattle = "Rceattle nlminb (s)") |>
+  gt::fmt_number(columns = c(rust_fd, rust_ad, rceattle), decimals = 3)
+```
+
+```{r}
+#| echo: false
+#| label: model26-newton-convergence
+newton_checks <- read.csv("results/model26_newton_benchmark_fit_checks.csv")
+newton_rust <- newton_checks[newton_checks$engine == "Rust Newton", ]
+newton_checks$optimizer <- paste0(newton_checks$optimizer_status, " [", newton_checks$convergence_code, "]")
+gt::gt(newton_checks[c("engine", "iterations", "final_nll", "max_abs_gradient",
+                       "min_cholesky_diagonal", "optimizer")]) |>
+  gt::tab_caption("Convergence and curvature in the final paired Newton and nlminb trial") |>
+  gt::cols_label(engine = "Solver", iterations = "Iterations", final_nll = "Final objective",
+                 max_abs_gradient = "Maximum absolute gradient",
+                 min_cholesky_diagonal = "Minimum Hessian Cholesky diagonal",
+                 optimizer = "Optimizer status [code]") |>
+  gt::fmt_number(columns = final_nll, decimals = 10) |>
+  gt::fmt_scientific(columns = max_abs_gradient, decimals = 2) |>
+  gt::fmt_number(columns = min_cholesky_diagonal, decimals = 5)
+```
+
+Rust used `r newton_rust$workers` workers to build each Hessian and assembled `r newton_rust$search_hessian_builds` during the search plus one at the fitted point. Rust aims for a maximum absolute gradient below $10^{-6}$ and can accept a point below $10^{-4}$ if the line search stalls or the solver reaches its step limit. Rceattle uses `nlminb()` with the relative, singular convergence, and parameter step tolerances set to $10^{-12}$. In every trial both solvers finished inside the bounds, had maximum absolute gradients below $10^{-4}$, and gave positive-definite final Hessians.
+
+In the final pair the objectives differed by `r format(newton_rust$abs_nll_difference_between_engines, digits = 3, scientific = TRUE)` and the largest fitted parameter difference was `r format(newton_rust$max_abs_parameter_difference_between_engines, digits = 3, scientific = TRUE)`. Rust checks that opposing Hessian entries agree before averaging them for factorization. The benchmark compares all 1,602,756 entries in the Rust and TMB Hessians at the common starting point and again at the Rust solution. The scaled difference divides each entry's absolute error by one plus the magnitude of the TMB entry. Both Hessians were positive definite at the Rust solution.
+
+```{r}
+#| echo: false
+#| label: model26-newton-hessian-agreement
+hessian_agreement <- data.frame(
+  point = c("Common starting point", "Rust solution"),
+  max_absolute = c(newton_rust$max_abs_hessian_difference_at_start,
+                   newton_rust$max_abs_hessian_difference_vs_rceattle),
+  max_scaled = c(newton_rust$max_scaled_hessian_difference_at_start,
+                 newton_rust$max_scaled_hessian_difference_vs_rceattle)
+)
+gt::gt(hessian_agreement) |>
+  gt::tab_caption("Entry-by-entry agreement between the Rust and TMB Hessians") |>
+  gt::cols_label(point = "Parameter vector", max_absolute = "Maximum absolute difference",
+                 max_scaled = "Maximum scaled difference") |>
+  gt::fmt_scientific(columns = c(max_absolute, max_scaled), decimals = 2)
+```
+
+[Benchmark script](benchmark_model26_newton.R) · [Paired timing trials](results/model26_newton_benchmark_trials.csv) · [Fit and Hessian checks](results/model26_newton_benchmark_fit_checks.csv)
+
+### Refit from farther starting values
+
+Each benchmark in this section uses the same 16 starting vectors. All 1,266 free parameters move in four directions generated with random seed 2600. Each direction starts with independent standard normal values, scaled so its root mean square is one. The four distances measure the root mean square change in the coordinates the optimizer sees. The $0.01\sin(j)$ start serves as a separate near-reference check. Every starting vector lies strictly within the saved bounds.
+
+The adaptive solver allows up to 100 accepted steps. A 60-step pilot left one of the farthest starts above the gradient threshold. At each iterate Rust obtains a Newton direction $p$ by solving
+
+$$
+(H+\lambda D)p=-g,
+$$
+
+where $D$ is diagonal with entries based on the magnitude of the Hessian diagonal and a positive floor. Rust raises $\lambda$ when it cannot factor the matrix or find a descent step. After an accepted step, it compares the observed objective reduction with the reduction predicted by the local quadratic. A nearly full step with good agreement lowers damping, and a short step or poor agreement raises it. The final convergence check still requires the original, unshifted Hessian to be positive definite. [Adaptive Newton solver](src/refit.rs)
+
+Rceattle retains the same `nlminb()` settings, with limits of 4,000 iterations and 5,000 evaluations and relative, singular convergence, and parameter step tolerances of $10^{-12}$. Each solver reports its own success status, and the benchmark checks fitted parameters independently. A fit passes the numerical check if it lies strictly within the bounds, the largest absolute TMB gradient component is below $10^{-4}$, and the exact TMB Hessian is positive definite. Recovery also requires the final objective to be within $10^{-7}$ of the saved fit.
+
+```{r}
+#| echo: false
+#| label: model26-farther-start-convergence
+start_summary <- read.csv("results/adaptive_newton/model26_starts_summary.csv")
+start_trials <- read.csv("results/adaptive_newton/model26_starts_trials.csv")
+old_summary <- read.csv("results/eight_step_newton/model26_starts_summary.csv")
+old_trials <- read.csv("results/eight_step_newton/model26_starts_trials.csv")
+
+start_groups <- unique(start_trials$start_group)
+engine_rows <- function(summary, engine) {
+  rows <- summary[summary$engine == engine, ]
+  rows[match(start_groups, rows$start_group), ]
+}
+rust_starts <- engine_rows(start_summary, "Rust Newton")
+native_starts <- engine_rows(start_summary, "Rceattle nlminb")
+rust_old <- engine_rows(old_summary, "Rust Newton")
+native_old <- engine_rows(old_summary, "Rceattle nlminb")
+start_key <- function(trials) paste(trials$start_id, trials$engine)
+old_trials <- old_trials[match(start_key(start_trials), start_key(old_trials)), ]
+start_fields <- c("start_id", "start_group", "engine", "rms_shift", "max_abs_shift", "initial_nll")
+stopifnot(isTRUE(all.equal(start_trials[start_fields], old_trials[start_fields],
+                           check.attributes = FALSE)),
+          identical(rust_starts$starts, native_starts$starts),
+          identical(rust_starts$starts, rust_old$starts),
+          identical(rust_starts$starts, native_old$starts),
+          identical(rust_starts$paired_recoveries, native_starts$paired_recoveries))
+farther <- rust_starts$start_group != "Near reference"
+farther_trials <- start_trials[start_trials$start_group != "Near reference", ]
+rust_farther <- farther_trials[farther_trials$engine == "Rust Newton", ]
+native_farther <- farther_trials[farther_trials$engine == "Rceattle nlminb", ]
+rust_old_farther <- old_trials[old_trials$engine == "Rust Newton" & old_trials$start_group != "Near reference", ]
+native_false_stop <- startsWith(native_farther$optimizer_status, "false convergence")
+native_objective_match <- is.finite(native_farther$final_nll_gap) & abs(native_farther$final_nll_gap) < 1e-7
+native_above_gradient <- is.finite(native_farther$max_abs_gradient) & native_farther$max_abs_gradient >= 1e-4
+rust_stops <- table(rust_farther$optimizer_status[!rust_farther$optimizer_success])
+rust_at_limit <- rust_farther[which(rust_farther$convergence_code == 8L), ]
+rust_stop_text <- if (sum(rust_stops) == 1L && nrow(rust_at_limit) == 1L && is.finite(rust_at_limit$final_nll_gap)) {
+  paste0("Start ", rust_at_limit$start_id, " reached the step limit with an objective ",
+         format(rust_at_limit$final_nll_gap, digits = 3), " units above the saved fit",
+         if (isFALSE(rust_at_limit$positive_definite_hessian)) " and a Hessian that failed Cholesky factorization." else ".")
+} else if (length(rust_stops)) {
+  paste0("The adaptive Rust stops were ",
+         paste(paste0(tolower(names(rust_stops)), " (", as.integer(rust_stops), ")"), collapse = ", "), ".")
+} else {
+  ""
+}
+rust_common <- rust_old_farther$saved_fit_recovered & rust_farther$saved_fit_recovered
+median_time <- function(x) formatC(median(x), digits = 3, format = "f")
+common_rust_time <- if (any(rust_common)) {
+  paste0("Across the ", sum(rust_common), " farther starts recovered by both Rust versions, median time was ",
+         median_time(rust_old_farther$attempt_seconds[rust_common]), " s for the eight-step solver and ",
+         median_time(rust_farther$attempt_seconds[rust_common]), " s for the adaptive solver.")
+} else {
+  "The two Rust versions shared zero verified recoveries at the farther starts."
+}
+start_distance <- formatC(rust_starts$rms_shift, digits = 3, format = "f")
+start_distance[!farther] <- paste0(start_distance[!farther], " (reference)")
+start_counts <- data.frame(
+  distance = start_distance,
+  starts = rust_starts$starts,
+  rust_prior = rust_old$saved_fit_recoveries,
+  rust_recovered = rust_starts$saved_fit_recoveries,
+  native_prior = native_old$saved_fit_recoveries,
+  native_recovered = native_starts$saved_fit_recoveries
+)
+gt::gt(start_counts) |>
+  gt::tab_caption("Starts that recovered the saved fit at each starting distance") |>
+  gt::tab_spanner(label = "Rust Newton", columns = c(rust_prior, rust_recovered)) |>
+  gt::tab_spanner(label = "Rceattle nlminb", columns = c(native_prior, native_recovered)) |>
+  gt::cols_label(distance = "RMS shift", starts = "Starts", rust_prior = "Eight-step",
+                 rust_recovered = "Adaptive", native_prior = "Earlier run", native_recovered = "Rerun")
+```
+
+Across the `r sum(rust_starts$starts[farther])` farther starts, the eight-step Rust solver recovered the saved fit `r sum(rust_old$saved_fit_recoveries[farther])` times and the adaptive solver recovered it `r sum(rust_starts$saved_fit_recoveries[farther])` times. Rceattle recovered it `r sum(native_starts$saved_fit_recoveries[farther])` times in the rerun. The starting objectives exceeded the saved objective by `r format(min(rust_starts$min_initial_nll_gap[farther]), digits = 3, big.mark = ",")` to `r format(max(rust_starts$max_initial_nll_gap[farther]), digits = 3, big.mark = ",")` negative log-likelihood units.
+
+The eight-step Rust solver stopped on `r sum(rust_old_farther$convergence_code == 5L)` farther starts when its Hessian adjustment failed and reached its step limit on `r sum(rust_old_farther$convergence_code == 8L)`. In the rerun, Rust reported success on `r sum(rust_farther$optimizer_success)` farther starts and passed the independent numerical check on `r sum(rust_farther$verified_convergence)`. `r rust_stop_text`
+
+Rceattle reported success on `r sum(native_farther$optimizer_success)` starts and passed the numerical check on `r sum(native_farther$verified_convergence)`. Its objective matched the saved fit within tolerance on `r sum(native_objective_match)` starts, and `r sum(native_above_gradient)` endpoints exceeded the gradient threshold. It reported `false convergence` on `r sum(native_false_stop)` starts, of which `r sum(native_false_stop & native_farther$saved_fit_recovered)` passed the independent recovery check.
+
+Rust's time includes the AD Hessians and Cholesky work done by its Newton solver. Rceattle's time includes `nlminb()` and a final exact Hessian and Cholesky attempt when it returns finite parameters. The separate TMB check of the Rust endpoint is outside the timed attempt. The median over all attempts includes runs that stopped before recovery. The paired medians use starts in the rerun where both solvers recovered the saved fit. `r common_rust_time`
+
+```{r}
+#| echo: false
+#| label: model26-farther-start-timing
+start_times <- data.frame(
+  distance = start_distance,
+  rust_old = rust_old$median_attempt_seconds,
+  rust_all = rust_starts$median_attempt_seconds,
+  native_old = native_old$median_attempt_seconds,
+  native_all = native_starts$median_attempt_seconds,
+  pairs = rust_starts$paired_recoveries,
+  rust_paired = rust_starts$median_paired_recovery_seconds,
+  native_paired = native_starts$median_paired_recovery_seconds
+)
+gt::gt(start_times) |>
+  gt::tab_caption("Median refit times from farther starting values") |>
+  gt::tab_spanner(label = "Rust Newton, all attempts", columns = c(rust_old, rust_all)) |>
+  gt::tab_spanner(label = "Rceattle, all attempts", columns = c(native_old, native_all)) |>
+  gt::tab_spanner(label = "Rerun, starts recovered by both", columns = c(pairs, rust_paired, native_paired)) |>
+  gt::cols_label(distance = "RMS shift", rust_old = "Eight-step (s)", rust_all = "Adaptive (s)",
+                 native_old = "Earlier (s)", native_all = "Rerun (s)",
+                 pairs = "Starts", rust_paired = "Rust (s)", native_paired = "Rceattle (s)") |>
+  gt::fmt_number(columns = c(rust_old, rust_all, native_old, native_all, rust_paired, native_paired), decimals = 3) |>
+  gt::sub_missing(columns = c(rust_paired, native_paired), missing_text = "—")
+```
+
+A dash in the paired timing columns marks a group with zero shared recoveries. The trial results include each optimizer's status, parameter and objective shifts, final gradient, and Hessian check. [Eight-step trial results](results/eight_step_newton/model26_starts_trials.csv) · [Adaptive Newton summary](results/adaptive_newton/model26_starts_summary.csv) · [Adaptive Newton trial results](results/adaptive_newton/model26_starts_trials.csv) · [Adaptive Newton log](results/adaptive_newton/model26_starts.log)
+
+### Refit with a stalled-start fallback
+
+The adaptive Newton run from `0.675-3` stalled in a nearly flat part of the [bottom-trawl survey selectivity](#bottom-trawl-survey) surface. The 1994 slope rose from 0.405 at the start to 158 at the stalled point. The logistic curve rounded to one at age-bin midpoints 2.5, 3.5, and 4.5, and the objective derivative of the 1994 log-slope deviation was below $10^{-30}$ in magnitude. The smallest eigenvalue of the exact TMB Hessian was $-2.38\times10^{-5}$. Annual log-slope deviations accounted for 99.98% of the squared length of that negative-curvature direction, primarily through the 2011 deviation. The nearest finite bound was 10.88 units away. The Rust and TMB Hessians agreed to within $1.27\times10^{-12}$ in scaled error at that point. [Endpoint diagnosis](results/model26_fallback_diagnosis.log)
+
+Rceattle's `nlminb()` recovered the saved fit from the original start. A separate `nlminb()` run from Newton's stalled endpoint finished at essentially the same objective as Newton. A diagnostic Newton restart restored only the 135 free bottom-trawl selectivity coordinates to their original values and kept the other endpoint estimates. It recovered the saved fit in 37 additional Newton steps. Together these checks point to the route the first solver took through the selectivity surface.
+
+The initial fallback policy tried one restart from the original starting vector when adaptive Newton reached its step limit or could not produce a usable descent step. It used limited-memory BFGS (L-BFGS) with equal scaling across coordinates. This quasi-Newton method builds a search direction from recent changes in the parameters and gradient. Adaptive Newton then refined the result and applied the same final gradient and unshifted Hessian checks. The restart was selected after diagnosing `0.675-3`, and the comparison below measures its performance on these 16 starts. [Newton refit](src/refit.rs) · [L-BFGS restart](src/refit/quasi_newton.rs)
+
+```{r}
+#| echo: false
+#| label: model26-stalled-start-benchmark
+fallback_summary <- read.csv("results/step_limit_fallback/model26_starts_summary.csv")
+fallback_trials <- read.csv("results/step_limit_fallback/model26_starts_trials.csv")
+fallback_trials <- fallback_trials[match(start_key(start_trials), start_key(fallback_trials)), ]
+fallback_fields <- c("fallback_used", "pre_fallback_newton_steps", "fallback_quasi_newton_steps")
+stopifnot(all(fallback_fields %in% names(fallback_trials)),
+          isTRUE(all.equal(start_trials[start_fields], fallback_trials[start_fields],
+                           check.attributes = FALSE)))
+rust_fallback <- engine_rows(fallback_summary, "Rust Newton")
+native_fallback <- engine_rows(fallback_summary, "Rceattle nlminb")
+stopifnot(identical(rust_starts$starts, rust_fallback$starts),
+          identical(native_starts$starts, native_fallback$starts),
+          identical(rust_fallback$paired_recoveries, native_fallback$paired_recoveries))
+final_farther <- fallback_trials[fallback_trials$start_group != "Near reference", ]
+final_rust <- final_farther[final_farther$engine == "Rust Newton", ]
+final_native <- final_farther[final_farther$engine == "Rceattle nlminb", ]
+fallback_activated <- final_rust[which(as.logical(final_rust$fallback_used)), ]
+fallback_rescued <- fallback_activated[which(fallback_activated$saved_fit_recovered), ]
+fallback_details <- if (nrow(fallback_rescued) == 1L) {
+  paste0("Start ", fallback_rescued$start_id, " recovered after ",
+         fallback_rescued$pre_fallback_newton_steps, " initial Newton steps, ",
+         fallback_rescued$fallback_quasi_newton_steps, " L-BFGS steps, and ",
+         fallback_rescued$iterations, " final Newton steps. The full attempt took ",
+         median_time(fallback_rescued$attempt_seconds), " seconds.")
+} else {
+  ""
+}
+matched_recovery <- final_farther[final_farther$both_saved_fit_recovered, ]
+paired_fallback_time <- if (nrow(matched_recovery)) {
+  paste0("Across the ", length(unique(matched_recovery$start_id)), " farther starts recovered by both solvers, median time was ",
+         median_time(matched_recovery$attempt_seconds[matched_recovery$engine == "Rust Newton"]),
+         " seconds for Rust and ",
+         median_time(matched_recovery$attempt_seconds[matched_recovery$engine == "Rceattle nlminb"]),
+         " seconds for Rceattle.")
+} else {
+  ""
+}
+easier <- start_trials$engine == "Rust Newton" & start_trials$rms_shift > 0.01 &
+  start_trials$rms_shift <= 0.075 + 1e-12
+fallback_comparison <- data.frame(
+  distance = start_distance,
+  starts = rust_fallback$starts,
+  adaptive_count = rust_starts$saved_fit_recoveries,
+  fallback_count = rust_fallback$saved_fit_recoveries,
+  native_count = native_fallback$saved_fit_recoveries,
+  adaptive_time = rust_starts$median_attempt_seconds,
+  fallback_time = rust_fallback$median_attempt_seconds,
+  native_time = native_fallback$median_attempt_seconds
+)
+gt::gt(fallback_comparison) |>
+  gt::tab_caption("Recovery and elapsed time on identical starts with the Rust fallback") |>
+  gt::tab_spanner(label = "Starts recovered", columns = c(adaptive_count, fallback_count, native_count)) |>
+  gt::tab_spanner(label = "Median seconds, all attempts", columns = c(adaptive_time, fallback_time, native_time)) |>
+  gt::cols_label(distance = "RMS shift", starts = "Starts", adaptive_count = "Adaptive Rust",
+                 fallback_count = "Rust with fallback", native_count = "Rceattle",
+                 adaptive_time = "Adaptive Rust", fallback_time = "Rust with fallback", native_time = "Rceattle") |>
+  gt::fmt_number(columns = c(adaptive_time, fallback_time, native_time), decimals = 3)
+```
+
+This comparison uses the same starting vectors, bounds, Rceattle controls, and independent convergence checks. Over the 16 farther starts, the Rust solver with fallback recovered `r sum(final_rust$saved_fit_recovered)` and Rceattle recovered `r sum(final_native$saved_fit_recovered)`. The fallback ran on `r nrow(fallback_activated)` of those starts. `r fallback_details`
+
+Across the `r sum(easier)` starts at RMS shifts 0.025 and 0.075, median Rust time was `r median_time(start_trials$attempt_seconds[easier])` seconds with adaptive Newton alone and `r median_time(fallback_trials$attempt_seconds[easier])` seconds with the fallback available. `r paired_fallback_time` The Rust times include the initial attempt, any restart, and the final AD Hessian and Cholesky check. [Archived step-limit summary](results/step_limit_fallback/model26_starts_summary.csv) · [Archived step-limit trials](results/step_limit_fallback/model26_starts_trials.csv) · [Archived step-limit log](results/step_limit_fallback/model26_starts.log)
+
+### Trigger the fallback early on a selectivity stall
+
+The trace of `0.675-3` showed a saturated bottom-trawl survey selectivity curve well before the step limit. The overall objective was still falling. To detect that local stall, Rust checks each estimated annual logistic slope and the corresponding curve during the first Newton attempt. At an active age-bin midpoint $a$, the logit is $k(a-a_{50})$, where $k$ is the slope and $a_{50}$ is the inflection age. A curve meets the stall conditions when all three criteria hold.
+
+- The slope is at least 10 per year of age.
+- The absolute logit is at least 20 at every active logistic age-bin midpoint. Age 1 uses a separate selectivity expression.
+- The absolute objective gradient for the annual log-slope deviation is at most $10^{-6}$.
+
+When the same annual curve meets these criteria at three consecutive accepted iterates, Rust tests the unshifted Hessian. A failed Cholesky factorization triggers the restart. L-BFGS starts from the original parameter vector, and damped Newton then refines the fit using the usual final gradient and Hessian checks. [Stall trace](results/model26_early_stall_trace.log) · [Rust refit](src/refit.rs) · [L-BFGS restart](src/refit/quasi_newton.rs)
+
+The early-trigger benchmark reruns the same 16 starts with the same bounds, `nlminb()` controls, and independent endpoint checks. The known failed start helped define the trigger, so the rerun measures recovery and unintended triggers on this batch. The next section tests a separate set of starts.
+
+```{r}
+#| echo: false
+#| label: model26-early-stall-benchmark
+early_summary <- read.csv("results/model26_starts_summary.csv")
+early_trials <- read.csv("results/model26_starts_trials.csv")
+early_trials <- early_trials[match(start_key(fallback_trials), start_key(early_trials)), ]
+stopifnot(isTRUE(all.equal(fallback_trials[start_fields], early_trials[start_fields],
+                           check.attributes = FALSE)),
+          all(c(fallback_fields, "fallback_trigger_code") %in% names(early_trials)))
+rust_early <- engine_rows(early_summary, "Rust Newton")
+native_early <- engine_rows(early_summary, "Rceattle nlminb")
+stopifnot(identical(rust_early$starts, rust_fallback$starts),
+          identical(native_early$starts, native_fallback$starts),
+          identical(rust_early$paired_recoveries, native_early$paired_recoveries))
+
+farther_rust <- early_trials$engine == "Rust Newton" & early_trials$start_group != "Near reference"
+early_triggers <- farther_rust & early_trials$fallback_trigger_code == 10L
+early_direct <- farther_rust & !early_trials$fallback_used & !fallback_trials$fallback_used
+stall_case_rust <- farther_rust & early_trials$start_id == "0.675-3"
+stall_case_native <- early_trials$engine == "Rceattle nlminb" & early_trials$start_id == "0.675-3"
+stopifnot(sum(stall_case_rust) == 1L, sum(stall_case_native) == 1L)
+early_case <- early_trials[stall_case_rust, ]
+late_case <- fallback_trials[stall_case_rust, ]
+early_details <- if (early_case$fallback_trigger_code == 10L && early_case$saved_fit_recovered) {
+  paste0("On start 0.675-3, the trigger fired after ", early_case$pre_fallback_newton_steps,
+         " accepted Newton steps. The earlier fallback began after ", late_case$pre_fallback_newton_steps,
+         " steps. The full Rust attempt took ", median_time(early_case$attempt_seconds),
+         " seconds with early detection and ", median_time(late_case$attempt_seconds),
+         " seconds in the earlier run. Rceattle took ",
+         median_time(early_trials$attempt_seconds[stall_case_native]),
+         " seconds on that start. The restarted Rust fit had a positive-definite TMB Hessian and a maximum absolute TMB gradient of ",
+         formatC(early_case$max_abs_gradient, digits = 2, format = "e"), ".")
+} else {
+  ""
+}
+direct_same_steps <- sum(early_trials$iterations[early_direct] == fallback_trials$iterations[early_direct])
+early_comparison <- data.frame(
+  distance = start_distance,
+  starts = rust_early$starts,
+  late_count = rust_fallback$saved_fit_recoveries,
+  early_count = rust_early$saved_fit_recoveries,
+  native_count = native_early$saved_fit_recoveries,
+  late_time = rust_fallback$median_attempt_seconds,
+  early_time = rust_early$median_attempt_seconds,
+  native_time = native_early$median_attempt_seconds
+)
+gt::gt(early_comparison) |>
+  gt::tab_caption("Verified recovery and attempt time with early stall detection") |>
+  gt::tab_spanner(label = "Starts recovered", columns = c(late_count, early_count, native_count)) |>
+  gt::tab_spanner(label = "Median seconds, all attempts", columns = c(late_time, early_time, native_time)) |>
+  gt::cols_label(distance = "RMS shift", starts = "Starts", late_count = "Step-limit Rust",
+                 early_count = "Early-trigger Rust", native_count = "Rceattle",
+                 late_time = "Step-limit Rust", early_time = "Early-trigger Rust", native_time = "Rceattle") |>
+  gt::fmt_number(columns = c(late_time, early_time, native_time), decimals = 3)
+```
+
+Across the 16 farther starts, early-trigger Rust recovered `r sum(rust_early$saved_fit_recoveries[farther])` and Rceattle recovered `r sum(native_early$saved_fit_recoveries[farther])`. The early trigger fired `r sum(early_triggers)` time`r if (sum(early_triggers) != 1L) "s" else ""`. `r early_details`
+
+On the `r sum(early_direct)` farther starts where both Rust runs used Newton alone, `r direct_same_steps` used the same number of accepted steps. Median Rust time over the eight easier starts at RMS shifts 0.025 and 0.075 was `r median_time(fallback_trials$attempt_seconds[easier])` seconds with the earlier fallback and `r median_time(early_trials$attempt_seconds[easier])` seconds with early detection. The Rust timings come from separate runs on identical starts. The current Rust and Rceattle timings come from the same benchmark. [Benchmark script](benchmark_model26_starts.R) · [Early-trigger summary](results/model26_starts_summary.csv) · [Early-trigger trials](results/model26_starts_trials.csv) · [Early-trigger log](results/model26_starts.log)
+
+### Test the stall trigger on fresh starts
+
+The validation batch uses seed 6200 to draw four new Gaussian directions over the same 1,266 free coordinates. Each direction is normalized to a root mean square (RMS) of one and reused at shifts of 0.025, 0.075, 0.225, and 0.675. The 16 starts therefore contain four directions observed at four distances. Every solver receives each starting vector. The benchmark cycles through the six possible solver orders and uses the same Rust release build for both fallback modes.
+
+The early-trigger rule, the 100-step limit, and the Rceattle controls are fixed for this batch. The independent recovery check again requires an interior fit with a maximum absolute TMB gradient below $10^{-4}$, a positive-definite exact TMB Hessian, and an objective within $10^{-7}$ of the saved fit. Rust's timing includes Newton, any restart, and the native final Hessian check. Rceattle's timing includes `nlminb()` and the final Hessian evaluation and factorization. TMB tape setup precedes the benchmark, and TMB checks the Rust endpoint after the Rust timer stops.
+
+```{r}
+#| echo: false
+#| label: model26-fresh-start-recovery
+fresh_trials <- read.csv("results/first_fresh_validation/model26_fresh_starts_trials.csv")
+fresh_methods <- c(early = "Rust early trigger",
+                   late = "Rust 100-step fallback",
+                   rceattle = "Rceattle nlminb")
+fresh_trials$method <- factor(fresh_trials$engine, levels = unname(fresh_methods))
+fresh_trials$distance <- factor(sprintf("%.3f", fresh_trials$rms_shift),
+                                levels = c("0.025", "0.075", "0.225", "0.675"))
+stopifnot(nrow(fresh_trials) == 48L, length(unique(fresh_trials$start_id)) == 16L,
+          identical(as.numeric(unique(fresh_trials$start_seed)), 6200),
+          all(is.finite(fresh_trials$attempt_seconds) & fresh_trials$attempt_seconds > 0),
+          !anyNA(fresh_trials[c("method", "distance", "saved_fit_recovered")]),
+          all(with(fresh_trials, table(start_id, method)) == 1L),
+          all(with(fresh_trials, table(distance, method)) == 4L))
+fresh_by_start <- split(fresh_trials, fresh_trials$start_id)
+stopifnot(all(vapply(fresh_by_start, function(rows) {
+  length(unique(rows$distance)) == 1L && length(unique(rows$initial_nll)) == 1L
+}, logical(1))))
+
+fresh_recoveries <- with(fresh_trials, xtabs(saved_fit_recovered ~ distance + method))
+fresh_elapsed <- with(fresh_trials, tapply(attempt_seconds, list(distance, method), median))
+fresh_native <- fresh_trials[fresh_trials$engine == fresh_methods["rceattle"], ]
+fresh_comparison <- data.frame(
+  distance = rownames(fresh_recoveries),
+  starts = 4L,
+  early_count = fresh_recoveries[, fresh_methods["early"]],
+  late_count = fresh_recoveries[, fresh_methods["late"]],
+  native_count = fresh_recoveries[, fresh_methods["rceattle"]],
+  early_time = fresh_elapsed[, fresh_methods["early"]],
+  late_time = fresh_elapsed[, fresh_methods["late"]],
+  native_time = fresh_elapsed[, fresh_methods["rceattle"]]
+)
+gt::gt(fresh_comparison) |>
+  gt::tab_caption("Recovery and elapsed time on 16 fresh starts") |>
+  gt::tab_spanner(label = "Starts recovered", columns = c(early_count, late_count, native_count)) |>
+  gt::tab_spanner(label = "Median seconds, all attempts", columns = c(early_time, late_time, native_time)) |>
+  gt::cols_label(distance = "RMS shift", starts = "Starts",
+                 early_count = "Early-trigger Rust", late_count = "100-step Rust",
+                 native_count = "Rceattle", early_time = "Early-trigger Rust",
+                 late_time = "100-step Rust", native_time = "Rceattle") |>
+  gt::fmt_number(columns = c(early_time, late_time, native_time), decimals = 3)
+```
+
+Early-trigger Rust recovered `r sum(fresh_recoveries[, fresh_methods["early"]])` of 16 starts, 100-step Rust recovered `r sum(fresh_recoveries[, fresh_methods["late"]])`, and Rceattle recovered `r sum(fresh_recoveries[, fresh_methods["rceattle"]])`. Rceattle reported optimizer success on `r sum(fresh_native$optimizer_success)` starts. Its objective was within tolerance on `r sum(abs(fresh_native$final_nll_gap) < 1e-7, na.rm = TRUE)` starts, and `r sum(fresh_native$max_abs_gradient >= 1e-4, na.rm = TRUE)` endpoints exceeded the independent gradient threshold.
+
+```{r}
+#| echo: false
+#| label: model26-fresh-start-paired-timing
+fresh_method_rows <- split(fresh_trials, fresh_trials$method)
+fresh_pairs <- function(first, second) {
+  first <- fresh_method_rows[[first]]
+  second <- fresh_method_rows[[second]]
+  second <- second[match(first$start_id, second$start_id), ]
+  first$other_recovered <- second$saved_fit_recovered
+  first$other_seconds <- second$attempt_seconds
+  first$other_iterations <- second$iterations
+  first$other_fallback <- second$fallback_used
+  first$other_pre_fallback_steps <- second$pre_fallback_newton_steps
+  first
+}
+fresh_pair_timing <- function(first, second) {
+  pair <- fresh_pairs(first, second)
+  common <- pair[pair$saved_fit_recovered & pair$other_recovered, ]
+  data.frame(first = first, second = second, shared_starts = nrow(common),
+             first_time = median(common$attempt_seconds),
+             second_time = median(common$other_seconds),
+             paired_difference = median(common$attempt_seconds - common$other_seconds))
+}
+fresh_paired <- rbind(
+  fresh_pair_timing(fresh_methods["early"], fresh_methods["late"]),
+  fresh_pair_timing(fresh_methods["early"], fresh_methods["rceattle"]),
+  fresh_pair_timing(fresh_methods["late"], fresh_methods["rceattle"])
+)
+fresh_rust_pairs <- fresh_pairs(fresh_methods["early"], fresh_methods["late"])
+fresh_triggers <- fresh_rust_pairs[fresh_rust_pairs$fallback_trigger_code == 10L, ]
+fresh_direct <- fresh_rust_pairs[!fresh_rust_pairs$fallback_used & !fresh_rust_pairs$other_fallback, ]
+fresh_first_steps <- sum(fresh_direct$iterations == fresh_direct$other_iterations)
+fresh_trigger_details <- if (nrow(fresh_triggers)) {
+  paste(vapply(seq_len(nrow(fresh_triggers)), function(i) {
+    row <- fresh_triggers[i, ]
+    paste0("On start ", row$start_id, ", the early trigger fired after ",
+           row$pre_fallback_newton_steps, " accepted Newton steps and recovery ",
+           if (row$saved_fit_recovered) "passed" else "failed", " the endpoint checks. ",
+           "The attempt took ", median_time(row$attempt_seconds), " seconds. The 100-step policy ran for ",
+           median_time(row$other_seconds), " seconds and ",
+           if (row$other_recovered) "passed" else "failed", " the same endpoint checks.",
+           if (row$other_fallback) paste0(" It restarted after ", row$other_pre_fallback_steps,
+                                          " initial Newton steps.") else "")
+  }, character(1)), collapse = " ")
+} else {
+  ""
+}
+fresh_joint_failures <- fresh_rust_pairs[!fresh_rust_pairs$saved_fit_recovered &
+                                         !fresh_rust_pairs$other_recovered, ]
+fresh_late_rows <- fresh_method_rows[[fresh_methods["late"]]]
+fresh_native_rows <- fresh_method_rows[[fresh_methods["rceattle"]]]
+fresh_failure_details <- paste(vapply(seq_len(nrow(fresh_joint_failures)), function(i) {
+  row <- fresh_joint_failures[i, ]
+  baseline <- fresh_late_rows[fresh_late_rows$start_id == row$start_id, ]
+  native <- fresh_native_rows[fresh_native_rows$start_id == row$start_id, ]
+  two_step_limits <- all(c(row$fallback_trigger_code, baseline$fallback_trigger_code) == 8L) &&
+    all(c(row$convergence_code, baseline$convergence_code) %in% 8L)
+  reason <- if (two_step_limits) {
+    steps <- c(row$fallback_quasi_newton_steps, baseline$fallback_quasi_newton_steps)
+    warmup <- if (steps[1L] == steps[2L]) paste(steps[1L], "L-BFGS steps each") else
+      paste0(steps[1L], " and ", steps[2L], " L-BFGS steps, respectively")
+    paste0("Both modes reached the initial 100-step limit, restarted with ",
+           warmup, ", and reached the second Newton step limit. ")
+  } else {
+    paste0("The early-trigger policy ended with ", tolower(row$optimizer_status),
+           " and the 100-step policy ended with ", tolower(baseline$optimizer_status), ". ")
+  }
+  scores <- unique(formatC(c(row$max_abs_gradient, baseline$max_abs_gradient),
+                            digits = 3, format = "g"))
+  score_text <- if (length(scores) == 1L) paste0("The maximum absolute final TMB gradient was ", scores, ". ") else
+    paste0("The maximum absolute final TMB gradients were ", paste(scores, collapse = " and "), ". ")
+  paste0("Both Rust modes missed recovery on start ", row$start_id, ". ", reason, score_text,
+         "Rceattle ", if (native$saved_fit_recovered) "recovered the saved fit" else "missed the recovery criteria",
+         " in ", median_time(native$attempt_seconds), " seconds.")
+}, character(1)), collapse = " ")
+gt::gt(fresh_paired) |>
+  gt::tab_caption("Paired timings among fresh starts that both solvers recovered") |>
+  gt::cols_label(first = "First solver", second = "Second solver",
+                 shared_starts = "Shared recoveries", first_time = "First median (s)",
+                 second_time = "Second median (s)",
+                 paired_difference = "Median paired difference (s)") |>
+  gt::fmt_number(columns = c(first_time, second_time, paired_difference), decimals = 3) |>
+  gt::sub_missing(columns = c(first_time, second_time, paired_difference), missing_text = "—")
+```
+
+There is one timed fit per solver on each start. The paired difference is calculated as first solver minus second solver on each start before taking the median. The common set differs across pairs when recovery differs.
+
+The early trigger fired on `r nrow(fresh_triggers)` of the 16 starts. `r fresh_trigger_details` The early-trigger policy used a fallback on `r sum(fresh_rust_pairs$fallback_used)` starts in total, and the 100-step policy used it on `r sum(fresh_rust_pairs$other_fallback)`. On the `r nrow(fresh_direct)` starts where both Rust modes used Newton alone, `r fresh_first_steps` had the same accepted step count.
+
+`r fresh_failure_details` [Benchmark script](benchmark_model26_starts.R) · [Archived fresh-start summary](results/first_fresh_validation/model26_fresh_starts_summary.csv) · [Archived fresh-start trials](results/first_fresh_validation/model26_fresh_starts_trials.csv) · [Archived fresh-start log](results/first_fresh_validation/model26_fresh_starts.log)
+
+### Refit the same fresh starts with the additional fallback
+
+On fresh start `0.675-2`, the first Newton attempt still had an objective of 122,403.70 after 100 steps, with a maximum absolute gradient of about 271,863. The L-BFGS restart began again at the original vector. Its first accepted step reduced the objective from about 2.56 million to 1.58 million and changed the 2015 log deviation in age at 50% selectivity by about 470 units. It drove the base log slope to about $-403$ and the 2015 log-slope deviation to about $-241$.
+
+The logistic selectivity curve rounded to 0.5 at every fitted age-bin midpoint as the slopes approached zero. Small changes to the log slope had almost no effect on selectivity. The early detector requires a steep curve and did not fire. The second Newton attempt ended at objective 2,910.87 with a maximum absolute gradient of 0.118. Its TMB Hessian was nearly singular, with 90 eigenvalues smaller than $10^{-8}$ in absolute value and a minimum of about $-1.74\times10^{-15}$. It failed the Cholesky check. [Failure trace](results/model26_fresh_failure_diagnosis.log)
+
+The revised fallback checks the bottom-trawl survey logits at the end of the ordinary L-BFGS restart. If all logistic age-bin logits in every year with an estimated slope deviation are within $10^{-8}$ of zero, Rust skips Newton refinement at that point. It runs L-BFGS again from the original starting vector, limiting each accepted change in a parameter coordinate to 0.25 and allowing up to 4,500 steps. The same capped restart is available if ordinary L-BFGS completes and the following Newton refinement fails. The final Newton phase uses the existing convergence and unshifted Hessian checks. [Rust refit](src/refit.rs) · [L-BFGS restart](src/refit/quasi_newton.rs)
+
+The rerun uses the same seed-6200 starting vectors, saved bounds, and independent endpoint checks. Each vector is fitted with the revised Rust solver and with Rceattle's bounded `nlminb()`. Times include any Rust restart and the solver's final Hessian and factorization. As in the earlier benchmark, the independent TMB checks of the Rust endpoints occur outside the Rust timer.
+
+```{r}
+#| echo: false
+#| label: model26-fresh-rescue
+rescue_trials <- read.csv("results/model26_fresh_rescue_trials.csv")
+rescue_methods <- c(fresh_methods["early"], fresh_methods["rceattle"])
+stopifnot(nrow(rescue_trials) == 32L, length(unique(rescue_trials$start_id)) == 16L,
+          identical(as.numeric(unique(rescue_trials$start_seed)), 6200),
+          setequal(rescue_trials$engine, unname(rescue_methods)),
+          all(with(rescue_trials, table(start_id, engine)) == 1L),
+          all(is.finite(rescue_trials$attempt_seconds) & rescue_trials$attempt_seconds > 0),
+          all(c("first_polish_newton_steps", "capped_restart_used", "capped_lbfgs_steps") %in%
+                names(rescue_trials)))
+
+prior_rust <- fresh_method_rows[[fresh_methods["early"]]]
+rescue_rows <- function(method) {
+  rows <- rescue_trials[rescue_trials$engine == method, ]
+  rows <- rows[match(prior_rust$start_id, rows$start_id), ]
+  fields <- c("start_id", "start_seed", "rms_shift", "max_abs_shift", "initial_nll")
+  stopifnot(isTRUE(all.equal(prior_rust[fields], rows[fields], check.attributes = FALSE)),
+            !anyNA(rows[c("saved_fit_recovered", "fallback_used")]))
+  rows
+}
+rescue_rust <- rescue_rows(fresh_methods["early"])
+rescue_native <- rescue_rows(fresh_methods["rceattle"])
+rescue_distances <- levels(fresh_trials$distance)
+rescue_table <- do.call(rbind, lapply(rescue_distances, function(distance) {
+  selected <- prior_rust$distance == distance
+  stopifnot(sum(selected) == 4L)
+  data.frame(distance, starts = sum(selected),
+             prior_count = sum(prior_rust$saved_fit_recovered[selected]),
+             rescue_count = sum(rescue_rust$saved_fit_recovered[selected]),
+             native_count = sum(rescue_native$saved_fit_recovered[selected]),
+             prior_time = median(prior_rust$attempt_seconds[selected]),
+             rescue_time = median(rescue_rust$attempt_seconds[selected]),
+             native_time = median(rescue_native$attempt_seconds[selected]))
+}))
+
+rescue_timing <- function(first, second, first_label, second_label, selected) {
+  if (!any(selected)) return("")
+  paste0("On ", sum(selected), " matched starts, median elapsed time was ",
+         median_time(first$attempt_seconds[selected]), " seconds for ", first_label,
+         " and ", median_time(second$attempt_seconds[selected]), " seconds for ", second_label,
+         ". The median within-start difference (first minus second) was ",
+         median_time(first$attempt_seconds[selected] - second$attempt_seconds[selected]), " seconds.")
+}
+rescue_direct <- !prior_rust$fallback_used & !rescue_rust$fallback_used &
+  prior_rust$saved_fit_recovered & rescue_rust$saved_fit_recovered
+rescue_easier <- rescue_direct & prior_rust$distance %in% c("0.025", "0.075")
+rescue_rust_timing <- rescue_timing(rescue_rust, prior_rust, "revised Rust", "earlier Rust", rescue_easier)
+rescue_paired <- rescue_rust$saved_fit_recovered & rescue_native$saved_fit_recovered
+rescue_paired_timing <- rescue_timing(rescue_rust, rescue_native, "revised Rust", "Rceattle", rescue_paired)
+rescue_case <- rescue_rust[rescue_rust$start_id == "0.675-2", ]
+rescue_case_prior <- prior_rust[prior_rust$start_id == "0.675-2", ]
+rescue_case_native <- rescue_native[rescue_native$start_id == "0.675-2", ]
+rescue_case_steps <- if (isTRUE(rescue_case$capped_restart_used)) {
+  paste0("The capped phase ran for ", rescue_case$capped_lbfgs_steps,
+         " L-BFGS steps, followed by ", rescue_case$iterations, " Newton steps. ",
+         if (rescue_case$first_polish_newton_steps == 0L) "The ordinary restart skipped Newton refinement." else
+           paste0("The ordinary restart had already used ", rescue_case$first_polish_newton_steps, " Newton steps."))
+} else {
+  ""
+}
+
+gt::gt(rescue_table) |>
+  gt::tab_caption("Recovery and elapsed time on the same 16 starts after the fallback change") |>
+  gt::tab_spanner(label = "Starts recovered", columns = c(prior_count, rescue_count, native_count)) |>
+  gt::tab_spanner(label = "Median seconds, all attempts", columns = c(prior_time, rescue_time, native_time)) |>
+  gt::cols_label(distance = "RMS shift", starts = "Starts", prior_count = "Earlier Rust",
+                 rescue_count = "Revised Rust", native_count = "Rceattle", prior_time = "Earlier Rust",
+                 rescue_time = "Revised Rust", native_time = "Rceattle") |>
+  gt::fmt_number(columns = c(prior_time, rescue_time, native_time), decimals = 3)
+```
+
+Revised Rust recovered `r sum(rescue_rust$saved_fit_recovered)` of 16 starts and Rceattle recovered `r sum(rescue_native$saved_fit_recovered)`. The additional restart ran on `r sum(rescue_rust$capped_restart_used)` of the Rust starts. On `0.675-2`, revised Rust `r if (rescue_case$saved_fit_recovered) "recovered the saved fit" else "missed the recovery criteria"` in `r median_time(rescue_case$attempt_seconds)` seconds, compared with `r median_time(rescue_case_prior$attempt_seconds)` seconds in the earlier Rust run. Rceattle `r if (rescue_case_native$saved_fit_recovered) "recovered it" else "missed the recovery criteria"` in `r median_time(rescue_case_native$attempt_seconds)` seconds. The revised Rust endpoint had a maximum absolute TMB gradient of `r formatC(rescue_case$max_abs_gradient, digits = 3, format = "e")`, and its exact TMB Hessian `r if (isTRUE(rescue_case$positive_definite_hessian)) "was positive definite" else "did not pass the positive-definiteness check"`. `r rescue_case_steps`
+
+Newton alone recovered `r sum(rescue_direct)` starts in both Rust runs. The accepted step count agreed on `r sum(prior_rust$iterations[rescue_direct] == rescue_rust$iterations[rescue_direct])` of those starts. For the two smallest shifts, 0.025 and 0.075, the timing comparison uses the starts both Rust versions recovered directly. `r rescue_rust_timing` For Rust against Rceattle the matched timing includes the starts both recovered. `r rescue_paired_timing`
+
+The failed start informed the fallback change, so the recovery counts describe this batch. [Benchmark script](benchmark_model26_starts.R) · [Rescue summary](results/model26_fresh_rescue_summary.csv) · [Rescue trials](results/model26_fresh_rescue_trials.csv) · [Rescue log](results/model26_fresh_rescue.log)
+
+### How tape reuse affects refits with `nlminb()`
+
+The baseline already reuses the recorded arithmetic for each gradient. To find the next bottleneck, a separate instrumented run timed every objective and gradient call during three paired refits. About 79% of the Rust refit elapsed outside these calls, including time in the shared optimizer, the R driver and the profiling code. The gradient was the larger of the two Rust callback costs.
+
+```{r}
+#| echo: false
+#| label: model26-refit-profile
+profile_before <- read.csv("results/model26_profile_before_cse.csv")
+profile_after <- read.csv("results/model26_profile_after_optimization.csv")
+profile_columns <- c("objective_seconds", "gradient_seconds", "other_seconds", "elapsed_seconds")
+profile_time <- data.frame(
+  stage = c("Objective calls", "Gradient calls", "Outside model callbacks", "Full refit"),
+  rust_before = as.numeric(profile_before[profile_before$engine == "Rust", profile_columns]),
+  rust_after = as.numeric(profile_after[profile_after$engine == "Rust", profile_columns]),
+  rceattle = as.numeric(profile_after[profile_after$engine == "Rceattle", profile_columns])
+)
+gt::gt(profile_time) |>
+  gt::tab_caption("Median seconds per refit with callback timing enabled") |>
+  gt::cols_label(stage = "Where time went", rust_before = "Rust before (s)",
+                 rust_after = "Rust optimized (s)", rceattle = "Rceattle (s)") |>
+  gt::fmt_number(columns = c(rust_before, rust_after, rceattle), decimals = 3)
+```
+
+The largest stage within a Rust gradient was the reverse sweep. It walks the tape backward to accumulate each operation's contribution to the gradient. In a separate profile of 1,000 gradient calls at varying parameters, removing duplicate operations shortened the tape from 110,392 to 83,341 entries. The reverse sweep fell from 0.327 to 0.253 ms and the forward pass fell from 0.248 to 0.189 ms. When two operations have the same inputs in the same order, the tape now computes them once. Their contributions combine during the reverse sweep, which can shift the last digits of a gradient component. [Tape code](src/ad.rs) · [native profile before](results/model26_replay_profile_before.log) · [native profile after compaction](results/model26_replay_profile_after.log)
+
+In the baseline refit, every Rust gradient call followed an objective call at exactly the same parameters. The optimizer now gets the gradient by running the reverse sweep on the forward values saved by the objective call. Rust checks branches when it computes new forward values. If a branch changes, Rust evaluates the objective directly and records a new tape when the gradient is requested. [Refit profiler](profile_model26.R) · [baseline profile trials](results/model26_profile_before_cse_trials.csv) · [optimized profile trials](results/model26_profile_after_optimization_trials.csv)
+
+Together these changes reduced time inside gradient callbacks from 0.424 to 0.219 seconds per refit. About 86% of the optimized refit elapsed outside the model callbacks in the instrumented runs.
+
+### Shared `nlminb()` benchmark and accuracy checks
+
+The benchmark measures the cost of requesting the objective and gradient separately. Both evaluators receive the same sequence of nine nearby parameter vectors through R, with the Rust fixture loaded and the Rceattle TMB tape built before timing. Across the nine points, the optimized Rust objective and gradient agree with Rceattle to within $6.83\times10^{-13}$ and $2.59\times10^{-12}$, respectively.
+
+Each timed refit starts at the same $0.01\sin(j)$ perturbation of the saved fit and calls bounded `nlminb()` with the same controls. The relative, singular convergence, and parameter step tolerances are all $10^{-12}$. The timings include the calls the optimizer makes to each evaluator. The benchmark checks final gradient magnitudes against $10^{-4}$ and evaluates the native Rceattle Hessian at both fitted vectors after timing.
+
+```{r}
+#| echo: false
+#| label: model26-benchmark
+timing <- read.csv("results/model26_benchmark.csv", stringsAsFactors = FALSE)
+baseline <- read.csv("results/profile_baseline/model26_benchmark.csv", stringsAsFactors = FALSE)
+baseline <- baseline[match(timing$operation, baseline$operation), ]
+stopifnot(identical(baseline$operation, timing$operation))
+timing <- data.frame(
+  operation = timing$operation,
+  rust_before_ms = 1000 * baseline$rust_seconds,
+  rust_after_ms = 1000 * timing$rust_seconds,
+  rceattle_ms = 1000 * timing$rceattle_seconds,
+  percent_less_time = 100 * (1 - timing$rust_seconds / baseline$rust_seconds)
+)
+gt::gt(timing) |>
+  gt::tab_caption("Median elapsed time on the same Model 26.0 fixture") |>
+  gt::cols_label(operation = "Operation", rust_before_ms = "Rust before (ms)",
+                 rust_after_ms = "Rust optimized (ms)", rceattle_ms = "Rceattle (ms)",
+                 percent_less_time = "Rust time saved (%)") |>
+  gt::fmt_number(columns = c(rust_before_ms, rust_after_ms, rceattle_ms), decimals = 3) |>
+  gt::fmt_number(columns = percent_less_time, decimals = 1)
+```
+
+Each run uses medians from five paired trials, alternating the order of Rust and Rceattle. The standalone gradient can reuse the recorded arithmetic. During the bounded refit it can also reuse the forward values from the optimizer's objective call. The profile above measures how much these changes affect time inside the refit.
+
+The [tape counters](results/model26_tape_usage.csv) recorded no rebuilds during the gradient batches or bounded refits. A separate [branch check](results/model26_tape_branch_checks.csv) lowered mean recruitment enough to activate the abundance floor, then restored the starting vector. Rust rebuilt in both directions, reused each rebuilt tape on a repeated call, and matched the Rceattle objective and gradient throughout.
+
+```{r}
+#| echo: false
+#| label: model26-benchmark-fit
+checks <- read.csv("results/model26_benchmark_fit_checks.csv", stringsAsFactors = FALSE)
+gt::gt(checks[c("engine", "nll", "iterations", "max_abs_gradient", "message",
+                "min_rceattle_cholesky_diagonal")]) |>
+  gt::tab_caption("Fit checks for the final paired timing trial") |>
+  gt::cols_label(engine = "Evaluator", nll = "Final objective", iterations = "Iterations",
+                 max_abs_gradient = "Maximum absolute gradient",
+                 message = "Optimizer status",
+                 min_rceattle_cholesky_diagonal = "Minimum Hessian Cholesky diagonal") |>
+  gt::fmt_number(columns = nll, decimals = 9) |>
+  gt::fmt_scientific(columns = max_abs_gradient, decimals = 2) |>
+  gt::fmt_number(columns = min_rceattle_cholesky_diagonal, decimals = 4)
+```
+
+All timed refits ended within the bounds and below the $10^{-4}$ gradient threshold. With the original tolerances, `nlminb()` reported code 1 ("false convergence") for the optimized Rust callback and code 0 ("relative convergence") for Rceattle. In the final pair the largest difference between fitted parameters was `r format(max(checks$max_abs_parameter_difference_between_engines), digits = 3, scientific = TRUE)` and the objectives differed by `r format(max(checks$abs_nll_difference_between_engines), digits = 3, scientific = TRUE)`. The exact Rceattle Hessian was positive definite at both endpoints. [Benchmark script](benchmark_model26.R) · [baseline timing trials](results/profile_baseline/model26_benchmark_trials.csv) · [optimized timing trials](results/model26_benchmark_trials.csv)
+
+### Approximate Model 26.0 with FIMS
+
+The FIMS 0.11.0 example uses its public catch-at-age components with the Model 26.0 hindcast inputs. It covers 1964–2026 and ages 1–15+, with 63 annual catches, 116 index observations, and 126 age compositions. It uses the saved natural mortality, annual fishery weights, and annual age-specific selectivity curves. The FIMS interface scales each fleet's selectivity to a probability, and the script transfers the inverse scaling to fishing mortality or catchability. The survey curves include fixed survival to the observation month calculated from the saved Model 26.0 total mortality. [FIMS model specification and benchmark](benchmark_model26_fims.R)
+
+```r
+selectivity <- methods::new(FIMS::AgeSpecificSelectivity)
+selectivity$n_ages$set(d$na)
+set_variables(selectivity$logit_sel_at_age, qlogis(pmax(s / normalizer, 1e-12)))
+
+growth <- methods::new(FIMS::EWAAGrowth)
+growth$n_years$set(d$ny)
+set_real(growth$weights, c(d$catch_weights, d$catch_weights[, d$ny]))
+
+recruitment <- methods::new(FIMS::BevertonHoltRecruitment)
+process <- methods::new(FIMS::LogDevsRecruitmentProcess)
+recruitment$SetRecruitmentProcessID(process$get_id())
+set_variables(recruitment$logit_steep, 40)
+```
+
+FIMS fixes initial numbers at the saved 1964 age distribution and uses the Beverton–Holt constant-mean limit with fixed recruitment deviation SD of one. It estimates 63 annual fishing mortality values, 62 annual log recruitment deviations, mean log recruitment, and five survey catchabilities. The script carries the corresponding Model 26.0 bounds for annual fishing mortality and recruitment deviations to FIMS. FIMS uses independent index errors and ordinary multinomial age compositions with the original effective sample sizes. The bottom-trawl likelihood uses the original covariance diagonal and estimates catchability directly. The Model 26.0 aging-error matrix is identity. These choices make the FIMS fit conditional on the saved selectivity, initial numbers, and survey timing offsets, with 131 fitted parameters and its own objective.
+
+```{r}
+#| echo: false
+#| label: model26-fims-runtime
+runtime_reference <- read.csv("results/model26_fims_runtime_reference/model26_newton_benchmark.csv")
+runtime_fims <- read.csv("results/model26_fims_comparison.csv")
+fims_aligned <- read.csv("results/model26_fims_aligned_checks.csv")
+fims_aligned_errors <- setNames(fims_aligned$max_scaled_difference, fims_aligned$quantity)
+runtime_fields <- c("engine", "parameters", "fit_seconds", "final_hessian_seconds",
+                    "final_cholesky_seconds", "total_seconds")
+runtime_reference$parameters <- 1266L
+runtime_comparison <- rbind(runtime_reference[runtime_fields], runtime_fims[runtime_fields])
+stopifnot(nrow(runtime_comparison) == 3L, runtime_fims$optimizer_code == 0L,
+          runtime_fims$max_abs_gradient < 1e-4, runtime_fims$min_cholesky_diagonal > 0)
+gt::gt(runtime_comparison) |>
+  gt::tab_caption("Median runtime for five fits of each model implementation") |>
+  gt::cols_label(engine = "Fit", parameters = "Free parameters", fit_seconds = "Fit (s)",
+                 final_hessian_seconds = "Final Hessian (s)", final_cholesky_seconds = "Final Cholesky (s)",
+                 total_seconds = "Total (s)") |>
+  gt::fmt_integer(columns = parameters) |>
+  gt::fmt_number(columns = c(fit_seconds, final_hessian_seconds, final_cholesky_seconds, total_seconds),
+                 decimals = 3)
+```
+
+At the aligned saved parameter values, FIMS reproduced Model 26.0 numbers at age, total mortality, March spawning biomass, and predicted catch within `r formatC(max(fims_aligned_errors[c("numbers_at_age", "total_mortality", "march_ssb", "catch")]), digits = 2, format = "e")` scaled difference. The maximum scaled differences were `r formatC(fims_aligned_errors["index"], digits = 2, format = "e")` for indices and `r formatC(fims_aligned_errors["composition"], digits = 2, format = "e")` for age compositions. This forward calculation holds the transported inputs fixed. The fitted trajectories below come from optimizing each implementation's objective. [Aligned prediction check](results/model26_fims_aligned_checks.csv)
+
+Rust and Rceattle start from the same nearby Model 26.0 perturbation. FIMS uses the corresponding perturbed values for its fitted quantities and the saved values for fixed inputs. The fit times include Hessians used during optimization, including the Newton polish after FIMS `nlminb()`. Model construction and tape setup occur before timing. Rust uses four Hessian workers, and the R workloads set BLAS thread limits to one. Each total is the median of the per-trial sums. The FIMS final maximum absolute gradient was `r formatC(runtime_fims$max_abs_gradient, digits = 2, format = "e")` with a positive-definite Hessian. The timings describe these workloads with their different parameter counts and objectives. [Rust and Rceattle timing trials](results/model26_fims_runtime_reference/model26_newton_benchmark_trials.csv) · [FIMS timing trials](results/model26_fims_trials.csv) · [FIMS fit log](results/model26_fims_benchmark.log)
+
+```{r}
+#| echo: false
+#| label: model26-fims-series-data
+reference_series <- read.csv("results/model26_reference_series.csv")
+fims_series <- read.csv("results/model26_fims_series.csv")
+plot_engines <- c("Rceattle", "Rust", "FIMS")
+population_series <- dplyr::bind_rows(reference_series, fims_series) |>
+  dplyr::mutate(engine = factor(engine, levels = plot_engines))
+stopifnot(!anyNA(population_series[c("engine", "year", "ssb", "recruitment")]),
+          all(is.finite(population_series$ssb) & is.finite(population_series$recruitment)),
+          all(with(population_series, table(year, engine)) == 1L),
+          identical(sort(unique(population_series$year)), 1964:2026))
+
+native_series <- reference_series[reference_series$engine == "Rceattle", ]
+population_gaps <- dplyr::inner_join(fims_series, native_series, by = "year", suffix = c("_fims", "_native"))
+ssb_gap <- max(abs(population_gaps$ssb_fims / population_gaps$ssb_native - 1))
+recruitment_gap <- max(abs(population_gaps$recruitment_fims / population_gaps$recruitment_native - 1))
+
+ssb_label <- "March spawning-stock biomass (kt)"
+recruitment_label <- "Age-1 recruitment (million fish)"
+plot_series <- dplyr::bind_rows(
+  dplyr::transmute(population_series, year, engine, quantity = ssb_label, value = ssb),
+  dplyr::transmute(population_series, year, engine, quantity = recruitment_label, value = recruitment)
+) |>
+  dplyr::mutate(quantity = factor(quantity, levels = c(ssb_label, recruitment_label)))
+
+plot_model26_series <- function() {
+  ggplot2::ggplot(plot_series, ggplot2::aes(x = year, y = value, colour = engine, linetype = engine)) +
+    ggplot2::geom_line(linewidth = 0.85) +
+    ggplot2::facet_wrap(~quantity, ncol = 1, scales = "free_y") +
+    ggplot2::scale_colour_manual(values = c(Rceattle = "#145683", Rust = "#6B3C8B", FIMS = "#AC3C11")) +
+    ggplot2::scale_linetype_manual(values = c(Rceattle = "solid", Rust = "dashed", FIMS = "longdash")) +
+    ggplot2::scale_y_continuous(labels = scales::label_number(big.mark = ",")) +
+    ggplot2::labs(x = "Year", y = NULL, colour = NULL, linetype = NULL) +
+    ggthemes::theme_few(base_size = 12) +
+    ggplot2::theme(legend.position = "bottom")
+}
+```
+
+The three biomass series use March female spawning-stock biomass. For FIMS, the script derives it from FIMS-fitted numbers and total mortality using the Model 26.0 spawning weights, maturity, and female fraction. Age-1 recruitment uses the first age in the FIMS population output. The Rust and Rceattle curves coincide at the saved vector. The largest FIMS differences from Rceattle over the hindcast were `r formatC(100 * ssb_gap, digits = 2, format = "f")`% for spawning biomass and `r formatC(100 * recruitment_gap, digits = 2, format = "f")`% for recruitment. [Rust and Rceattle time series](results/model26_reference_series.csv) · [FIMS time series](results/model26_fims_series.csv)
+
+```{r}
+#| echo: false
+#| label: fig-model26-fims-stock-series
+#| fig-cap: "March female spawning-stock biomass and age-1 recruitment, 1964–2026"
+#| fig-alt: "Two panels compare stock trajectories from Rust, Rceattle, and FIMS. The three lines closely track one another. Spawning biomass rises from about 1,350 kt in 1964 to a peak near 4,300 kt in the mid-1980s and ends near 3,000 kt. Recruitment varies sharply across years, with peaks above 50,000 million fish."
+#| fig-width: 8.3
+#| fig-height: 6.4
+plot_model26_series()
+```
+
+### Benchmark the same 131-parameter model in all three engines
+
+Rust, Rceattle, and FIMS fit the FIMS conditional specification above. The common parameter vector contains 63 annual log fishing mortalities, five log survey catchabilities, one mean log recruitment, and 62 annual recruitment deviations. All three use the corresponding entries from the same perturbed Model 26.0 vector. The fishing mortality and recruitment deviation bounds come from Model 26.0. Mean log recruitment and log catchability are unbounded. FIMS converts the common parameters to its internal order and adjusts the scale of fishing mortality and survey catchability to compensate for its selectivity normalization. [Matched starts, bounds, and estimates](results/model26_conditional_coefficients.csv) · [FIMS parameter map](conditional_model26_fims.R)
+
+Each fit uses the same 63 catches, 116 index observations, and 126 age compositions. The likelihood includes lognormal catch and acoustic indices, independent normal observations for the other indices, age compositions scored as multinomials with effective counts, and normal recruitment deviations with SD one. The BTS observation variances come from the diagonal of the Model 26.0 covariance matrix. The saved initial abundance and annual selectivities are fixed. Survey selectivity includes survival to the survey month at the saved total mortality, while the population advances using the total mortality at the current parameters. Each recruitment deviation is estimated directly with its normal penalty. This joint likelihood uses no Laplace integration.
+
+Rust starts the recurrence with the fixed age distribution. Beginning in the second year, it sets $N_{1,y}=\exp(\mu_R+\delta_y)$ and adds $\tfrac12(\delta_y/\sigma_R)^2$ to the objective. The fixed Gaussian normalization is added once with the other data constants. [Rust conditional likelihood](src/conditional.rs)
+
+```rust
+if year > 0 {
+    let deviation = p[MEAN_LOG_RECRUITMENT + year];
+    numbers[0] = (mean_log_recruitment + deviation).exp();
+    let standardized = deviation * T::c(self.inverse_recruitment_sd);
+    nll = nll + T::c(0.5) * standardized * standardized;
+}
+```
+
+The R adapter calls Rceattle’s native TMB objective with empirical selectivity and the matching likelihood options. Rceattle computes first-year recruitment as an exponential of mean log recruitment plus a first-year deviation. The adapter sets that deviation to the log of fixed 1964 age-1 abundance minus mean log recruitment. It removes the density term for that constrained deviation, restores the lognormal density constants, and applies the chain rule to the native gradient and Hessian. This gives the optimizer the same 131 free coordinates as Rust and FIMS. [Rceattle configuration and derivative map](conditional_model26_rceattle.R)
+
+```{r}
+#| echo: false
+#| label: model26-conditional-agreement
+conditional_agreement <- read.csv("results/model26_conditional_agreement.csv")
+conditional_evals <- read.csv("results/model26_conditional_evaluations.csv")
+conditional_fits <- read.csv("results/model26_conditional_fits.csv")
+conditional_pars <- read.csv("results/model26_conditional_coefficients.csv")
+conditional_engines <- c("Rust", "Rceattle", "FIMS")
+conditional_agreement_fields <- c("objective_difference", "gradient_difference", "hessian_difference")
+conditional_agreement_summary <- aggregate(conditional_agreement[conditional_agreement_fields],
+  conditional_agreement[c("engine", "comparison")], max)
+stopifnot(nrow(conditional_agreement) == 21L,
+          nrow(conditional_pars) == 131L,
+          all(conditional_agreement$objective_difference < 1e-7),
+          all(conditional_agreement$scaled_gradient_difference < 1e-8),
+          all(conditional_agreement$scaled_hessian_difference < 1e-8))
+conditional_agreement_summary$pair <- with(conditional_agreement_summary, paste(engine, comparison, sep = " / "))
+gt::gt(conditional_agreement_summary[c("pair", conditional_agreement_fields)]) |>
+  gt::tab_caption("Largest absolute differences at seven shared parameter vectors") |>
+  gt::cols_label(pair = "Engine pair", objective_difference = "Objective",
+                 gradient_difference = "Gradient entry", hessian_difference = "Hessian entry") |>
+  gt::fmt_scientific(columns = dplyr::all_of(conditional_agreement_fields), decimals = 2)
+```
+
+The checks cover the saved and perturbed starting vectors, two additional shifts, and the three fitted endpoints. The starting negative log likelihood was `r formatC(conditional_agreement$objective[conditional_agreement$point == "start"][1L], digits = 8, format = "f")`. The gradient and Hessian comparisons also divide each difference by one plus the larger absolute entry in the pair. All scaled differences were below $10^{-8}$. [Agreement at each vector](results/model26_conditional_agreement.csv)
+
+```{r}
+#| echo: false
+#| label: model26-conditional-timing
+conditional_operations <- c("objective", "gradient", "hessian")
+conditional_timing <- do.call(rbind, lapply(conditional_engines, function(engine_name) {
+  evals <- conditional_evals[conditional_evals$engine == engine_name, ]
+  fits <- conditional_fits[conditional_fits$engine == engine_name, ]
+  values <- vapply(conditional_operations, function(op) median(evals$milliseconds[evals$operation == op]), 0.0)
+  data.frame(engine = engine_name, as.list(values), refit_ms = 1000 * median(fits$refit_seconds),
+             final_hessian_ms = 1000 * median(fits$final_hessian_seconds),
+             final_chol_ms = 1000 * median(fits$final_cholesky_seconds),
+             total_ms = 1000 * median(fits$total_seconds))
+}))
+stopifnot(nrow(conditional_evals) == 45L, nrow(conditional_fits) == 15L,
+          all(conditional_evals$milliseconds > 0), all(conditional_fits$refit_seconds > 0))
+gt::gt(conditional_timing) |>
+  gt::tab_caption("Median elapsed times in milliseconds for the same 131-parameter model") |>
+  gt::tab_spanner("Per evaluation", columns = dplyr::all_of(conditional_operations)) |>
+  gt::tab_spanner("Per fit", columns = c(refit_ms, final_hessian_ms, final_chol_ms, total_ms)) |>
+  gt::cols_label(engine = "Engine", objective = "Objective", gradient = "Gradient", hessian = "Hessian",
+                 refit_ms = "Refit", final_hessian_ms = "Final Hessian", final_chol_ms = "Cholesky",
+                 total_ms = "Total") |>
+  gt::fmt_number(columns = -engine, decimals = 3)
+```
+
+For the evaluation timings, each engine repeatedly cycled through the same four pre-fit vectors in each of five trials. The Hessian timing covers the full $131 \times 131$ matrix computed by automatic differentiation. Each refit used the same bounded `nlminb()` controls, with one optional Newton polishing routine shared by all three engines. Refit time includes any Hessians used by that routine. The final Hessian and Cholesky factorization are timed separately and added to each trial's total. Timing excludes model construction and tape setup and includes the R interface to each engine. Runs were serial with one Hessian worker in Rust and one thread for R linear algebra. [Benchmark script](benchmark_model26_conditional.R) · [Evaluation trials](results/model26_conditional_evaluations.csv) · [Fit trials](results/model26_conditional_fits.csv)
+
+```{r}
+#| echo: false
+#| label: model26-conditional-convergence
+conditional_fit_checks <- do.call(rbind, lapply(conditional_engines, function(engine_name) {
+  d <- conditional_fits[conditional_fits$engine == engine_name, ]
+  data.frame(engine = engine_name, optimizer_code = paste(sort(unique(d$optimizer_code)), collapse = ", "),
+             iterations = paste(range(d$iterations), collapse = "–"), median_nll = median(d$final_nll),
+             max_score = max(d$max_abs_gradient), min_cholesky = min(d$min_cholesky_diagonal),
+             bound_margin = min(d$min_bound_margin))
+}))
+conditional_endpoint_gap <- max(apply(conditional_pars[conditional_engines], 1L, function(x) diff(range(x))))
+stopifnot(conditional_endpoint_gap < 1e-6, diff(range(conditional_fits$final_nll)) < 1e-7,
+          all(conditional_fit_checks$max_score < 1e-4),
+          all(conditional_fit_checks$min_cholesky > 0), all(conditional_fit_checks$bound_margin > 0))
+gt::gt(conditional_fit_checks) |>
+  gt::tab_caption("Convergence and curvature checks across five refits per engine") |>
+  gt::cols_label(engine = "Engine", optimizer_code = "PORT code", iterations = "PORT iterations",
+                 median_nll = "Final objective", max_score = "Largest |gradient|",
+                 min_cholesky = "Smallest Cholesky diagonal", bound_margin = "Closest bound") |>
+  gt::fmt_number(columns = median_nll, decimals = 8) |>
+  gt::fmt_number(columns = c(min_cholesky, bound_margin), decimals = 4) |>
+  gt::fmt_scientific(columns = max_score, decimals = 2)
+```
+
+Rust's `nlminb()` pass reported false convergence (code 1). Rceattle and FIMS returned code 0. Every refit took one Newton polishing step and ended at an interior solution with a positive-definite Hessian and maximum absolute gradient below $10^{-4}$. The fitted log parameters differed by at most `r formatC(conditional_endpoint_gap, digits = 2, format = "e")` across engines. At this shared dimension, dividing 131 by each elapsed time gives the same speed ranking as the timings. The comparison describes the arithmetic and optimization cost of this conditional likelihood. The full Model 26.0 refits above also estimate annual selectivity deviations. [Fit log](results/model26_conditional_benchmark.log)
+
+### Integrate the recruitment deviations with Laplace
+
+The three engines use the same catches, indices, compositions, and recruitment density as in the joint benchmark. Each outer fit estimates 63 annual log fishing mortalities, five log catchabilities, and mean log recruitment. The 62 recruitment deviations for 1965–2026 enter the integral with independent normal densities and SD one. The 69 outer starts and bounds match the joint benchmark. Each refit starts its first inner solve at the joint benchmark's starting deviations. The integral uses the full Gaussian support. The earlier joint optimizer used numerical bounds of $[-15,15]$ on those deviations. [Starting values and fitted coefficients](results/model26_laplace_coefficients.csv)
+
+For each trial vector $\theta$ of outer parameters, the inner optimizer finds the mode $\widehat{u}(\theta)$ by minimizing the joint negative log likelihood $f(\theta,u)$ over the deviations. Let $H_{uu}$ be the Hessian of $f$ with respect to those 62 deviations, evaluated at the mode. The outer optimizer then minimizes
+
+$$
+f_{\mathrm{Laplace}}(\theta) = f\bigl(\theta,\widehat{u}(\theta)\bigr)
+  + \tfrac{1}{2}\log\det H_{uu} - \tfrac{62}{2}\log(2\pi).
+$$
+
+The log determinant changes with the trial vector. The outer gradient accounts for this change, including the movement of the inner mode. Rceattle and FIMS use TMB's Laplace evaluator. Rust calculates the inner mode and log determinant from its joint AD tape. It differentiates the determinant and uses the inner Hessian to account for the mode's dependence on the outer parameters. [Rust Laplace code](src/conditional/laplace.rs) · [Rceattle adapter](conditional_model26_rceattle.R) · [FIMS adapter](conditional_model26_fims.R)
+
+The Rust function below assembles the marginal objective. `factor` is the Cholesky factor of $H_{uu}$, so the sum of the logs of its diagonal gives half the log determinant. `RANDOM` is 62. Rust reuses the solved mode and factor when the optimizer asks for the gradient at the same point.
+
+```rust
+fn marginal_value(&self) -> f64 {
+    self.joint_value + self.factor.half_log_determinant() - RANDOM as f64 * HALF_LOG_2PI
+}
+```
+
+```{r}
+#| echo: false
+#| label: model26-laplace-timing
+laplace_evals <- read.csv("results/model26_laplace_evaluations.csv")
+laplace_fits <- read.csv("results/model26_laplace_fits.csv")
+laplace_checks <- read.csv("results/model26_laplace_agreement.csv")
+laplace_pars <- read.csv("results/model26_laplace_coefficients.csv")
+stopifnot(nrow(laplace_fits) == 9L, nrow(laplace_evals) == 27L, nrow(laplace_pars) == 131L,
+          sum(laplace_pars$role == "mode") == 62L, nrow(laplace_checks) == 21L)
+laplace_timing <- do.call(rbind, lapply(conditional_engines, function(engine_name) {
+  e <- laplace_evals[laplace_evals$engine == engine_name, ]
+  f <- laplace_fits[laplace_fits$engine == engine_name, ]
+  values <- vapply(conditional_operations, function(operation) median(e$milliseconds[e$operation == operation]), 0.0)
+  data.frame(engine = engine_name, method = "Laplace (69 outer)", as.list(values),
+             refit_ms = 1000 * median(f$refit_seconds),
+             final_hessian_ms = 1000 * median(f$final_hessian_seconds),
+             total_ms = 1000 * median(f$total_seconds))
+}))
+laplace_timing_compare <- dplyr::bind_rows(
+  dplyr::mutate(conditional_timing, method = "Joint (131)") |> dplyr::select(-final_chol_ms), laplace_timing
+) |>
+  dplyr::mutate(engine = factor(engine, levels = conditional_engines)) |>
+  dplyr::arrange(engine, method)
+laplace_fastest <- laplace_timing$engine[which.min(laplace_timing$total_ms)]
+laplace_rust_ratio <- laplace_timing$total_ms[laplace_timing$engine == "Rust"] /
+  conditional_timing$total_ms[conditional_timing$engine == "Rust"]
+gt::gt(laplace_timing_compare, groupname_col = "engine") |>
+  gt::tab_caption("Median elapsed times in milliseconds for the joint and Laplace fits") |>
+  gt::tab_spanner("Per evaluation", columns = dplyr::all_of(conditional_operations)) |>
+  gt::tab_spanner("Per fit", columns = c(refit_ms, final_hessian_ms, total_ms)) |>
+  gt::cols_label(method = "Fit", objective = "Objective", gradient = "Gradient", hessian = "Hessian",
+                 refit_ms = "Refit", final_hessian_ms = "Final Hessian", total_ms = "Total") |>
+  gt::fmt_number(columns = -method, decimals = 3)
+```
+
+The Laplace tests use three serial trials. Standalone calls cycle through four shared outer vectors. The marginal Hessian batch visits those four vectors once per trial. Each marginal Hessian uses 138 gradient evaluations, one on either side of each of the 69 outer parameters, at a step of $10^{-4}$. The joint fits and the inner Laplace solves use AD Hessians. The refits use the same `nlminb()` controls as the joint benchmark, with a common Newton polish when the score is at least $10^{-6}$. Refit time includes any polishing Hessian. The final outer Hessian starts from the fitted point and the current inner mode. Its calculation and factorization contribute to the total. Setup and tape creation occur before timing. [Benchmark script](benchmark_model26_laplace.R) · [Evaluation timings](results/model26_laplace_evaluations.csv) · [Refit timings](results/model26_laplace_fits.csv)
+
+`r laplace_fastest` had the shortest total Laplace refit time. In Rust the Laplace run took `r formatC(laplace_rust_ratio, digits = 1, format = "f")` times as long as the joint run including the final curvature checks. Each marginal evaluation requires an inner mode and its curvature. The shared numerical outer Hessian repeats that calculation at perturbed points.
+
+```{r}
+#| echo: false
+#| label: model26-laplace-convergence
+laplace_convergence <- do.call(rbind, lapply(conditional_engines, function(engine_name) {
+  f <- laplace_fits[laplace_fits$engine == engine_name, ]
+  data.frame(engine = engine_name, code = paste(sort(unique(f$optimizer_code)), collapse = ", "),
+             nll = median(f$final_nll), outer_score = max(f$max_abs_gradient),
+             inner_score = max(f$inner_max_abs_gradient), outer_chol = min(f$min_cholesky_diagonal),
+             inner_chol = min(f$inner_min_cholesky_diagonal))
+}))
+laplace_error_fields <- c("objective_difference", "gradient_difference", "mode_difference", "scaled_hessian_difference")
+laplace_errors <- vapply(laplace_checks[laplace_error_fields], max, 0.0, na.rm = TRUE)
+laplace_endpoint_gap <- max(apply(laplace_pars[paste0(conditional_engines, "_laplace")], 1L,
+                                   function(x) diff(range(x))))
+stopifnot(laplace_endpoint_gap < 2e-5, all(laplace_convergence$outer_score < 1e-4),
+          all(laplace_convergence$inner_score < 1e-7),
+          all(laplace_convergence$outer_chol > 0), all(laplace_convergence$inner_chol > 0))
+gt::gt(laplace_convergence) |>
+  gt::tab_caption("Laplace convergence and curvature checks across three refits per engine") |>
+  gt::cols_label(engine = "Engine", code = "PORT code", nll = "Marginal objective",
+                 outer_score = "Outer max |gradient|", inner_score = "Inner max |gradient|",
+                 outer_chol = "Outer min Cholesky diagonal", inner_chol = "Inner min Cholesky diagonal") |>
+  gt::fmt_number(columns = nll, decimals = 8) |>
+  gt::fmt_number(columns = c(outer_chol, inner_chol), decimals = 3) |>
+  gt::fmt_scientific(columns = c(outer_score, inner_score), decimals = 2)
+```
+
+Across the four pre-fit vectors and three fitted vectors, the largest absolute differences among engines were `r formatC(laplace_errors["objective_difference"], digits = 2, format = "e")` for the marginal objective, `r formatC(laplace_errors["gradient_difference"], digits = 2, format = "e")` for a gradient entry, and `r formatC(laplace_errors["mode_difference"], digits = 2, format = "e")` for a recruitment deviation at the inner mode. The starting outer Hessians agreed within `r formatC(laplace_errors["scaled_hessian_difference"], digits = 2, format = "e")` after scaling each difference by one plus the larger absolute entry. The fitted outer coordinates and inner modes agreed within `r formatC(laplace_endpoint_gap, digits = 2, format = "e")` log units. Both Hessians were positive definite at every final fit. The joint negative log likelihood and the marginal objective include different terms. To compare the two fits on a common objective, the trial file also gives the joint likelihood evaluated at the fitted Laplace coordinates and their conditional modes. [Pointwise checks](results/model26_laplace_agreement.csv) · [Fit log](results/model26_laplace_benchmark.log)
+
+#### Profile and reuse the inner Hessian factor
+
+The baseline Rust solver started each inner solve from the previous mode and built 62 AD Hessian columns at every Newton step. It built those columns again at convergence for the Laplace correction. One instrumented refit tallied native time across `nlminb()`, the Newton polish, and the final marginal Hessian. Building the inner Hessian columns took about 69% of elapsed time. Cholesky factorization took about a tenth of one percent. That repeated construction also affected the outer Hessian, which evaluates the marginal gradient at 138 nearby vectors. [Baseline profile](results/model26_laplace_profile_baseline.csv)
+
+The revised solver can use the previous mode's Cholesky factor to calculate a step at the current outer vector. For the current inner score $g_u$ and the factored Hessian $H_{uu,\mathrm{prev}}$ from the preceding mode, it solves
+
+$$
+H_{uu,\mathrm{prev}}\,d_u = -g_u.
+$$
+
+It evaluates the joint objective and score at each proposed step. It reuses the factor for at most six steps and switches to exact curvature if the line search fails or the maximum absolute inner score falls by less than half. The inner score threshold stays at $2\times10^{-9}$. At the accepted mode, Rust builds and factors the exact Hessian for the Laplace objective and gradient. [Solver and safeguards](src/conditional/laplace.rs)
+
+```{r}
+#| echo: false
+#| label: model26-laplace-profile
+laplace_profile_before <- read.csv("results/model26_laplace_profile_baseline.csv")
+laplace_profile_after <- read.csv("results/model26_laplace_profile_optimized.csv")
+laplace_profile_stages <- c("hessian_columns", "logdet_gradient", "cholesky")
+laplace_profile_totals <- function(profile) {
+  by_stage <- vapply(laplace_profile_stages, function(s) sum(profile$seconds[profile$stage == s]), 0.0)
+  c(by_stage, other = sum(profile$seconds) - sum(by_stage))
+}
+laplace_profile_summary <- data.frame(
+  stage = c("Build inner Hessian columns", "Differentiate the log determinant", "Factor inner Hessian", "Other work"),
+  before = unname(laplace_profile_totals(laplace_profile_before)),
+  after = unname(laplace_profile_totals(laplace_profile_after))
+)
+laplace_builds_before <- sum(laplace_profile_before$calls[laplace_profile_before$stage == "hessian_columns"])
+laplace_builds_after <- sum(laplace_profile_after$calls[laplace_profile_after$stage == "hessian_columns"])
+laplace_final_builds_before <- subset(laplace_profile_before, phase == "final_hessian" & stage == "hessian_columns")$calls
+laplace_final_builds_after <- subset(laplace_profile_after, phase == "final_hessian" & stage == "hessian_columns")$calls
+stopifnot(laplace_builds_after < laplace_builds_before,
+          sum(laplace_profile_summary$after) < sum(laplace_profile_summary$before))
+gt::gt(laplace_profile_summary) |>
+  gt::tab_caption("Time by stage in one profiled Rust refit per solver version, in seconds") |>
+  gt::cols_label(stage = "Stage", before = "Before factor reuse", after = "After factor reuse") |>
+  gt::fmt_number(columns = c(before, after), decimals = 3)
+```
+
+Exact Hessian block builds fell from `r format(laplace_builds_before, big.mark = ",")` to `r format(laplace_builds_after, big.mark = ",")` in the profiled fits. For the final marginal Hessian alone, they fell from `r laplace_final_builds_before` to `r laplace_final_builds_after` across the same 138 gradient evaluations. After factor reuse, differentiating the log determinant was the largest stage. The benchmark timings below come from release builds with the profiling timers disabled. [Factor-reuse profile](results/model26_laplace_profile_optimized.csv) · [Profiling driver](profile_model26_laplace.R)
+
+```{r}
+#| echo: false
+#| label: model26-laplace-before-after
+laplace_baseline_evals <- read.csv("results/model26_laplace_baseline/model26_laplace_evaluations.csv")
+laplace_baseline_fits <- read.csv("results/model26_laplace_baseline/model26_laplace_fits.csv")
+laplace_baseline_pars <- read.csv("results/model26_laplace_baseline/model26_laplace_coefficients.csv")
+laplace_factor_evals <- read.csv("results/model26_laplace_factor_reuse/model26_laplace_evaluations.csv")
+laplace_factor_fits <- read.csv("results/model26_laplace_factor_reuse/model26_laplace_fits.csv")
+laplace_factor_pars <- read.csv("results/model26_laplace_factor_reuse/model26_laplace_coefficients.csv")
+laplace_history <- read.csv("results/model26_laplace_factor_reuse/model26_laplace_mode_history.csv")
+rust_baseline_evals <- subset(laplace_baseline_evals, engine == "Rust")
+rust_baseline_fits <- subset(laplace_baseline_fits, engine == "Rust")
+rust_factor_evals <- subset(laplace_factor_evals, engine == "Rust")
+rust_factor_fits <- subset(laplace_factor_fits, engine == "Rust")
+rust_laplace_timing <- subset(laplace_timing, engine == "Rust")
+rust_timings <- function(evals, fits) {
+  c(unname(vapply(conditional_operations, function(s) median(evals$milliseconds[evals$operation == s]), 0.0)),
+    1000 * median(fits$refit_seconds), 1000 * median(fits$total_seconds))
+}
+laplace_before_after <- data.frame(
+  step = c("Objective", "Gradient", "Marginal Hessian", "Refit with polish", "Refit with final Hessian and factorization"),
+  before_ms = rust_timings(rust_baseline_evals, rust_baseline_fits),
+  after_ms = rust_timings(rust_factor_evals, rust_factor_fits)
+)
+laplace_before_after$speedup <- laplace_before_after$before_ms / laplace_before_after$after_ms
+laplace_exact_fit_difference <- max(abs(laplace_baseline_pars$Rust_laplace - laplace_factor_pars$Rust_laplace))
+laplace_start_fields <- c("parameter", "start", "lower", "upper")
+stopifnot(identical(laplace_baseline_pars[laplace_start_fields], laplace_factor_pars[laplace_start_fields]),
+          nrow(laplace_history) == 8L, laplace_exact_fit_difference < 2e-5)
+gt::gt(laplace_before_after) |>
+  gt::tab_caption("Median Rust timing before and after reuse, in milliseconds") |>
+  gt::cols_label(step = "Step", before_ms = "Before", after_ms = "After", speedup = "Speedup") |>
+  gt::fmt_number(columns = c(before_ms, after_ms), decimals = 3) |>
+  gt::fmt_number(columns = speedup, decimals = 2)
+```
+
+Across cold resets and warm visits in forward and reverse order at the four probes, the largest difference in a recruitment mode entry was `r formatC(max(laplace_history$mode_difference), digits = 2, format = "e")`. Across the original and factor-reuse Rust fits, the fitted coordinates and conditional modes differed by at most `r formatC(laplace_exact_fit_difference, digits = 2, format = "e")` log units. The factor-reuse `nlminb()` runs returned false convergence (code 1) before polishing. The shared Newton polish brought the outer score below $2\times10^{-9}$ in all three trials. [Original timing trials](results/model26_laplace_baseline/model26_laplace_fits.csv) · [Factor-reuse timing trials](results/model26_laplace_factor_reuse/model26_laplace_fits.csv) · [Cold and warm mode checks](results/model26_laplace_factor_reuse/model26_laplace_mode_history.csv)
+
+#### Batch directions in the log-determinant gradient
+
+After the solver reused inner factors, the log-determinant gradient took about half of the profiled Rust refit time. For $H_{uu}=LL^\mathsf{T}$, the 62 columns $d_j$ of $L^{-\mathsf{T}}$ satisfy $H_{uu}^{-1}=\sum_j d_jd_j^\mathsf{T}$. At each inner mode the derivative of the Laplace curvature term with respect to a joint parameter $z$ is
+
+$$
+\frac{1}{2}\frac{\partial}{\partial z}\log\det H_{uu}
+= \frac{1}{2}\sum_{j=1}^{62} d_j^\mathsf{T}\frac{\partial H_{uu}}{\partial z} d_j.
+$$
+
+Rust holds the directions fixed while differentiating each Hessian contraction, then applies the implicit correction for movement of the recruitment mode. The previous implementation visited the tape forward and backward for each direction. The revised implementation processes four independent directions per visit. The final group holds two directions. It uses the same 62 contributions in the original summation order and requires 16 forward and 16 reverse visits per gradient. [Rust trace derivative](src/ad/third.rs)
+
+```{r}
+#| echo: false
+#| label: model26-logdet-profile
+trace_scalar <- read.csv("results/model26_laplace_trace_profile_trace_scalar.csv")
+trace_batched <- read.csv("results/model26_laplace_trace_profile_trace_batched.csv")
+trace_phases <- c("prepare", "forward", "reverse")
+trace_per_call <- function(data) {
+  base <- data[data$stage == "prepare", ]
+  stage_seconds <- vapply(trace_phases, function(stage) sum(data$seconds[data$stage == stage]), 0.0)
+  1000 * c(stage_seconds, total = sum(base$logdet_seconds)) / sum(base$logdet_calls)
+}
+trace_passes <- function(data) sum(data$calls[data$stage == "forward"]) /
+  sum(data$logdet_calls[data$stage == "prepare"])
+trace_calls <- sum(trace_scalar$logdet_calls[trace_scalar$stage == "prepare"])
+trace_scalar_ms <- trace_per_call(trace_scalar)
+trace_batched_ms <- trace_per_call(trace_batched)
+stopifnot(trace_passes(trace_scalar) == 62, trace_passes(trace_batched) == 16,
+          trace_calls == sum(trace_batched$logdet_calls[trace_batched$stage == "prepare"]),
+          trace_batched_ms[["total"]] < trace_scalar_ms[["total"]])
+trace_timing <- data.frame(stage = c("Prepare tape derivatives", "Forward sweeps", "Reverse sweeps", "Total trace derivative"),
+                           scalar = unname(trace_scalar_ms), batched = unname(trace_batched_ms))
+gt::gt(trace_timing) |>
+  gt::tab_caption("Profiled log-determinant gradient time per call, in milliseconds") |>
+  gt::cols_label(stage = "Stage", scalar = "One direction", batched = "Four directions") |>
+  gt::fmt_number(columns = c(scalar, batched), decimals = 3)
+```
+
+The profiles used the same Rust build and allowed inner-factor reuse in both fits. Each completed `r trace_calls` log-determinant gradients. The table reports stage totals divided by that call count. The reverse sweeps were the largest cost within each derivative. Batching reduced the full derivative time from `r formatC(trace_scalar_ms[["total"]], digits = 2, format = "f")` to `r formatC(trace_batched_ms[["total"]], digits = 2, format = "f")` ms per call. [Scalar trace profile](results/model26_laplace_trace_profile_trace_scalar.csv) · [Batched trace profile](results/model26_laplace_trace_profile_trace_batched.csv)
+
+```{r}
+#| echo: false
+#| label: model26-logdet-matched-benchmark
+trace_benchmark <- data.frame(
+  step = laplace_before_after$step,
+  scalar = laplace_before_after$after_ms,
+  batched = unname(unlist(rust_laplace_timing[c(conditional_operations, "refit_ms", "total_ms")]))
+)
+trace_benchmark$speedup <- trace_benchmark$scalar / trace_benchmark$batched
+trace_fit_gap <- max(abs(laplace_factor_pars$Rust_laplace - laplace_pars$Rust_laplace))
+trace_mode_history <- read.csv("results/model26_laplace_mode_history.csv")
+stopifnot(identical(laplace_factor_pars[laplace_start_fields], laplace_pars[laplace_start_fields]),
+          trace_fit_gap < 2e-5, max(trace_mode_history$mode_difference) < 1e-7)
+gt::gt(trace_benchmark) |>
+  gt::tab_caption("Median release Rust timings with the scalar and batched trace gradients, in milliseconds") |>
+  gt::cols_label(step = "Step", scalar = "One direction", batched = "Four directions", speedup = "Speedup") |>
+  gt::fmt_number(columns = c(scalar, batched), decimals = 3) |>
+  gt::fmt_number(columns = speedup, decimals = 2)
+```
+
+The three-engine timing table above uses the batched Rust gradient. The scalar and batched Rust fits started with the same parameters and bounds. Their estimates and modes differed by at most `r formatC(trace_fit_gap, digits = 2, format = "e")` log units. The rerun checked the marginal objective, gradient, and inner modes against FIMS and Rceattle, as well as the shared numerical marginal Hessian at the starting vector. The PORT codes are recorded before the Newton polish. [Rerun trials](results/model26_laplace_fits.csv) · [Cross-engine checks](results/model26_laplace_agreement.csv)
+
+```{r}
+#| echo: false
+pollock_hessian_pattern <- read.csv("results/model26_laplace_hessian_sparsity.csv")
+stopifnot(nrow(pollock_hessian_pattern) == 2L, all(pollock_hessian_pattern$effects == 62L),
+          all(pollock_hessian_pattern$hessian_lower_nonzero == pollock_hessian_pattern$possible_lower),
+          all(pollock_hessian_pattern$factor_lower_nonzero == pollock_hessian_pattern$possible_lower))
+```
+
+The trace formula also explains when Takahashi selected inversion can help. For a sparse inner Hessian, only inverse entries paired with nonzero Hessian derivatives contribute to $\operatorname{tr}(H_{uu}^{-1}\,\partial H_{uu}/\partial z)$. TMB uses an inverse subset to obtain these weights for automatic differentiation. In Model 26.0, all `r format(pollock_hessian_pattern$possible_lower[1L], big.mark = ",")` lower-triangular entries of the 62 × 62 inner Hessian and its factor were nonzero at the starting and fitted modes. Cohorts overlap in later observations, including through the plus group. This leaves little scope for selecting a smaller inverse in the exact pollock calculation. [Hessian nonzero counts](results/model26_laplace_hessian_sparsity.csv) · [TMB inverse-subset derivation](https://www.jstatsoft.org/article/view/v070i05)
+
+```{r}
+#| echo: false
+#| label: model26-laplace-estimates
+laplace_series <- read.csv("results/model26_laplace_series.csv")
+laplace_pair <- function(quantity, joint, laplace) data.frame(quantity, joint, laplace, change = laplace / joint - 1)
+laplace_r <- laplace_series[laplace_series$engine == "Rceattle", ]
+laplace_wide <- tidyr::pivot_wider(laplace_r, names_from = method, values_from = c(ssb, recruitment))
+laplace_final <- laplace_r[laplace_r$year == max(laplace_r$year), ]
+laplace_d <- laplace_pars[laplace_pars$parameter == "mean_log_R", ]
+laplace_summary <- rbind(
+  laplace_pair("Mean recruitment parameter (million fish)", exp(laplace_d$Rceattle_joint), exp(laplace_d$Rceattle_laplace)),
+  laplace_pair("2026 fishing mortality scalar (per year)", exp(laplace_pars$Rceattle_joint[63L]), exp(laplace_pars$Rceattle_laplace[63L])),
+  laplace_pair("2026 March spawning biomass (kt)", laplace_final$ssb[1L], laplace_final$ssb[2L]),
+  laplace_pair("2026 age-1 recruitment (million fish)", laplace_final$recruitment[1L], laplace_final$recruitment[2L])
+)
+stopifnot(identical(laplace_final$method, c("joint", "laplace")), nrow(laplace_series) == 378L,
+          laplace_pars$parameter[63L] == "log_F[2026]")
+gt::gt(laplace_summary) |>
+  gt::tab_caption("Effect of integrating recruitment deviations on selected estimates") |>
+  gt::cols_label(quantity = "Quantity", joint = "Joint", laplace = "Laplace", change = "Change") |>
+  gt::fmt_number(columns = c(joint, laplace), decimals = 3) |>
+  gt::fmt_percent(columns = change, decimals = 2)
+```
+
+The estimate table and plot use Rceattle's two fitted vectors. The Laplace trajectories use the conditional mode of the recruitment deviations at the fitted outer parameters. For example, the age-1 value is $\exp(\widehat{\mu}_R + \widehat{u}_y)$ for years after 1964. The largest changes in any year were `r formatC(100 * max(abs(laplace_wide$ssb_laplace / laplace_wide$ssb_joint - 1)), digits = 2, format = "f")`% for March spawning biomass and `r formatC(100 * max(abs(laplace_wide$recruitment_laplace / laplace_wide$recruitment_joint - 1)), digits = 2, format = "f")`% for age-1 recruitment. [Year-by-year series for all engines](results/model26_laplace_series.csv)
+
+```{r}
+#| echo: false
+#| label: fig-model26-laplace-change
+#| fig-cap: "Change in spawning biomass and age-1 recruitment from integrating the recruitment deviations"
+#| fig-alt: "Two panels plot yearly percentage changes from the joint fit to the Laplace fit for March spawning biomass and age-1 recruitment. The reference is zero change."
+#| fig-width: 8.3
+#| fig-height: 5.8
+laplace_change_series <- laplace_wide |>
+  dplyr::transmute(year, `March spawning biomass` = ssb_laplace / ssb_joint - 1,
+                  `Age-1 recruitment` = recruitment_laplace / recruitment_joint - 1) |>
+  tidyr::pivot_longer(-year, names_to = "quantity", values_to = "change") |>
+  dplyr::mutate(quantity = factor(quantity, levels = c("March spawning biomass", "Age-1 recruitment")))
+ggplot2::ggplot(laplace_change_series, ggplot2::aes(year, change)) +
+  ggplot2::geom_hline(yintercept = 0, colour = "#727272", linetype = "dashed") +
+  ggplot2::geom_line(colour = "#145683", linewidth = 0.9) +
+  ggplot2::facet_wrap(~quantity, ncol = 1, scales = "free_y") +
+  ggplot2::scale_y_continuous(labels = scales::label_percent(accuracy = 0.01)) +
+  ggplot2::labs(x = "Year", y = "Change from the joint fit") +
+  ggthemes::theme_few(base_size = 12)
+```
+
+### Try reading two model decisions in the code
+
+1. In [the population recurrence](src/population.rs), can you point to the incoming age-14 cohort and the surviving fish already in 15+? Which year's mortality does each use?
+2. In [the survey prediction](src/observations.rs), can you find where the observation month affects survival and where a biomass index first differs from a numbers index?
+
+To repeat the checks and the farther-start benchmarks, run these commands from the Rust crate directory. The exporter requires the pinned Rceattle library and selected fit in the local assessment checkout. It writes private snapshots under `local-fixtures/`. The release executable reads those snapshots independently of R. The earlier timing files stay available for comparison.
+
+```bash
+Rscript --vanilla export_model26.R
+Rscript --vanilla export_model26.R "$HOME/_mymods/pollock/ebswp_rceattle" \
+  local-fixtures/perturbed.tsv 0.01
+cargo build --release --offline
+Rscript --vanilla benchmark_spde.R > results/spde_benchmark.log 2>&1
+Rscript --vanilla benchmark_spde.R 100 > results/spde_10000_benchmark.log 2>&1
+Rscript --vanilla benchmark_spde.R 100 --sparse > results/spde_10000_sparse_benchmark.log 2>&1
+Rscript --vanilla benchmark_spde.R 200 --sparse > results/spde_40000_sparse_benchmark.log 2>&1
+Rscript --vanilla benchmark_spde_kappa.R gaussian 200 > results/spde_40000_kappa_gaussian_benchmark.log 2>&1
+Rscript --vanilla benchmark_spde_kappa.R poisson 200 > results/spde_40000_kappa_poisson_benchmark.log 2>&1
+Rscript --vanilla benchmark_spde_poisson_profile.R > results/spde_40000_kappa_poisson_profile.log 2>&1
+Rscript --vanilla benchmark_spde_poisson_profile.R --check-tmb
+Rscript --vanilla benchmark_spde_kappa.R poisson 200 4 > results/spde_40000_kappa_poisson_domain4_benchmark.log 2>&1
+Rscript --vanilla benchmark_spde_poisson_profile.R --wide > results/spde_40000_kappa_poisson_domain4_profile.log 2>&1
+target/release/ebs_pollock_rust verify local-fixtures/base.tsv
+target/release/ebs_pollock_rust verify local-fixtures/perturbed.tsv
+target/release/ebs_pollock_rust tables local-fixtures/base.tsv results
+target/release/ebs_pollock_rust tables local-fixtures/perturbed.tsv results model26_shifted
+target/release/ebs_pollock_rust refit local-fixtures/perturbed.tsv local-fixtures/base.tsv
+Rscript --vanilla benchmark_model26.R
+Rscript --vanilla benchmark_model26_starts.R > results/model26_starts.log 2>&1
+Rscript --vanilla benchmark_model26_starts.R --fresh-rescue > results/model26_fresh_rescue.log 2>&1
+Rscript --vanilla profile_model26.R after_optimization
+target/release/ebs_pollock_rust series local-fixtures/base.tsv > results/model26_reference_series.csv
+mkdir -p results/model26_fims_runtime_reference
+EBS_MODEL26_BENCHMARK_OUTPUT="$PWD/results/model26_fims_runtime_reference" \
+  Rscript --vanilla benchmark_model26_newton.R > results/model26_fims_runtime_reference/model26_newton_benchmark.log 2>&1
+Rscript --vanilla benchmark_model26_fims.R --check
+Rscript --vanilla benchmark_model26_fims.R > results/model26_fims_benchmark.log 2>&1
+Rscript --vanilla benchmark_model26_conditional.R --check
+Rscript --vanilla benchmark_model26_conditional.R > results/model26_conditional_benchmark.log 2>&1
+cargo build --release --offline --features laplace-profile
+EBS_LAPLACE_PROFILE_DISABLE_REUSE=1 EBS_LAPLACE_PROFILE_SCALAR_TRACE=1 Rscript --vanilla profile_model26_laplace.R baseline
+EBS_LAPLACE_PROFILE_SCALAR_TRACE=1 Rscript --vanilla profile_model26_laplace.R trace_scalar
+Rscript --vanilla profile_model26_laplace.R trace_batched
+cargo build --release --offline
+Rscript --vanilla benchmark_model26_laplace.R --check
+Rscript --vanilla benchmark_model26_laplace.R > results/model26_laplace_benchmark.log 2>&1
+quarto render model26-walkthrough.qmd
+```
+
+The HTML can be shared privately on its own. It embeds the equations and comparison tables. The raw observations and parameter snapshots stay in the local fixture directory. Links to Rust source files are available when the HTML is opened alongside the crate.
+
+```{=html}
+<script>
+// Give the lightbox the same embedded image that the document displays.
+for (const link of document.querySelectorAll("a.lightbox")) {
+  const image = link.querySelector('img[src^="data:image/"]');
+  if (image) {
+    link.href = image.src;
+    link.dataset.type = "image";
+  }
+}
+</script>
+```
