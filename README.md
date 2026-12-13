@@ -1,5 +1,9 @@
 # pRUStAM
 
+<nav aria-label="Project navigation">
+  <a href="https://jimianelli.github.io/fisheries-rust/" style="display:inline-block;padding:.45rem .85rem;border-radius:.4rem .4rem 0 0;background:#153c50;color:white;font-weight:600;">← Fisheries Rust</a>
+</nav>
+
 pRUStAM is a Rust implementation of the historical Eastern Bering Sea walleye
 pollock Model 26.0. The project evaluates and fits the historical model, checks
 objective values and gradients against pinned Rceattle/TMB runs, and compares

@@ -11,6 +11,11 @@ format:
     embed-resources: true
     html-math-method: mathml
     code-overflow: wrap
+    include-before-body:
+      text: |
+        <nav aria-label="Project navigation">
+          <a href="https://jimianelli.github.io/fisheries-rust/" style="display:inline-block;padding:.45rem .85rem;border-radius:.4rem .4rem 0 0;background:#153c50;color:white;font-weight:600;">← Fisheries Rust</a>
+        </nav>
     include-in-header:
       text: |
         <style>
